@@ -112,7 +112,8 @@ def test_a_loss_above_the_stock_is_reported_and_the_stock_is_not_exceeded(square
     lulc, layers = square
     projected, report = allocate([20, 0, -20, 0], lulc, layers)
     assert (projected == 3).sum() == 0 and (projected != lulc).sum() == 16
-    assert set(report.loc[~report.met, 'reason']) == {'loss exceeds the land that may change'}
+    unmet = report[~report.met].set_index('class_id').reason.to_dict()
+    assert unmet == {1: 'impossible with these scores and requests', 3: 'loss exceeds the land that may change'}
 
 
 def test_protected_land_gives_nothing_and_does_not_count_as_stock(square):
@@ -121,7 +122,8 @@ def test_protected_land_gives_nothing_and_does_not_count_as_stock(square):
     valid[4] = 0
     projected, report = allocate([10, 0, -10, 0], lulc, layers, valid=valid)
     assert (projected[4] == lulc[4]).all() and (projected != lulc).sum() == 8
-    assert set(report.loc[~report.met, 'reason']) == {'loss exceeds the land that may change'}
+    unmet = report[~report.met].set_index('class_id').reason.to_dict()
+    assert unmet == {1: 'impossible with these scores and requests', 3: 'loss exceeds the land that may change'}
 
 
 def test_scores_that_allow_nothing_are_told_apart_from_a_split_that_fails(square):
@@ -130,13 +132,14 @@ def test_scores_that_allow_nothing_are_told_apart_from_a_split_that_fails(square
     layers[0][lulc != 3], layers[1][lulc != 4] = 0, 0
     request = [4, 4, -4, -4]
     _, report = allocate(request, lulc, layers, 'proportional')
-    assert set(report.loc[~report.met, 'reason']) == {'this split does not place it, another one would'}
+    assert set(report.loc[~report.met, 'reason']) == {'not placed by this split, not shown impossible'}
     projected, report = allocate(request, lulc, layers, 'proportional_repaired')
     assert report.met.all() and (projected[lulc == 3] == 1).sum() == 4 and (projected[lulc == 4] == 2).sum() == 4
 
     layers[0] = 0
     _, report = allocate(request, lulc, layers, 'proportional_repaired')
-    assert set(report.loc[~report.met, 'reason']) == {'no assignment places the request with these scores'}
+    unmet = report[~report.met].set_index('class_id').reason.to_dict()
+    assert unmet == {1: 'impossible with these scores and requests', 3: 'impossible with these scores and requests'}
 
 
 def test_multiplicative_constraints_limit_what_a_split_may_ask(square):
@@ -147,25 +150,117 @@ def test_multiplicative_constraints_limit_what_a_split_may_ask(square):
     assert report.met.all() and not ((projected == 1) & (lulc == 3)).any()
 
 
+def can_be_met_in_whole_cells(request, lulc, eligible, ha, tolerance, only=None):
+    """Exact answer by integer programming: some choice of whole cells, taken only from losing classes by gaining ones, meets every class.
+
+    With only, the other classes may be missed, but may not move further than their request plus the tolerance.
+    """
+    from scipy.optimize import LinearConstraint, milp
+    n = len(request)
+    moves = [(i, j, p) for i in range(n) for j in range(n) if request[i] < 0 < request[j] for p in np.flatnonzero(((lulc == i + 1) & eligible[j]).ravel())]
+    if not moves:
+        return bool((np.abs(request) <= tolerance).all())
+    net, once = np.zeros((n, len(moves))), np.zeros((lulc.size, len(moves)))
+    for v, (i, j, p) in enumerate(moves):
+        net[i, v], net[j, v], once[p, v] = -ha.ravel()[p], ha.ravel()[p], 1
+    used = once[once.any(axis=1)]
+    low, high = request - tolerance, request + tolerance
+    if only is not None:
+        free = np.arange(n) != only
+        low, high = np.where(free & (request > 0), -np.inf, low), np.where(free & (request < 0), np.inf, high)
+    return milp(np.zeros(len(moves)), constraints=[LinearConstraint(net, low, high), LinearConstraint(used, 0, 1)],
+                integrality=np.ones(len(moves)), bounds=(0, 1)).status == 0
+
+
 @pytest.mark.parametrize('rule', RULES)
-def test_the_largest_possible_number_of_cells_is_placed_after_repair(rule):
-    """Random eligibility: repaired must reach the most cells any assignment of the totals could, and the report must agree."""
-    rng = np.random.default_rng(9)
-    n_short, n_repaired = 0, 0
-    for _ in range(60):
+@pytest.mark.parametrize('share', [.15, .3, .5])
+def test_reasons_agree_with_an_exact_solver(rule, share):
+    """Nothing called impossible can be met, nothing reported as met is missed, and both kinds of case occur."""
+    rng = np.random.default_rng(int(share * 100))
+    seen = {'impossible': 0, 'possible': 0}
+    for _ in range(40):
         n, lulc = 4, rng.integers(1, 5, (6, 6))
-        layers = rng.random((n, 6, 6)) * (rng.random((n, 6, 6)) < .5)
-        request = balanced_request(rng, lulc, n, np.ones(1), share=.7)
-        projected, report = allocate(request, lulc, layers, rule)
-        flows = np.array([[((lulc == i) & (projected == j)).sum() for j in range(1, n + 1)] for i in range(1, n + 1)]) * (1 - np.eye(n, dtype=int))
-        assert (flows.sum(axis=1) <= np.maximum(-request, 0)).all() and (flows.sum(axis=0) <= np.maximum(request, 0)).all()
-        unmet = not report.met.all()
-        n_short += unmet
-        if unmet and rule == 'proportional_repaired':
-            assert set(report.loc[~report.met, 'reason']) == {'no assignment places the request with these scores'}
-        if rule == 'proportional' and 'this split does not place it, another one would' in set(report.reason):
-            n_repaired += 1
-    assert n_short > 0 and (rule == 'proportional_repaired' or n_repaired > 0)
+        ha = np.round(rng.uniform(.5, 1, (6, 6)), 2)
+        layers = rng.random((n, 6, 6)) * (rng.random((n, 6, 6)) < share)
+        request = balanced_request(rng, lulc, n, np.ones(1), share=.7) * .75
+        _, report = allocate(request, lulc, layers, rule, ha=ha)
+        possible = can_be_met_in_whole_cells(request, lulc, layers > 0, ha, report.tolerance_ha.iloc[0])
+        if report.met.all():
+            assert possible
+        if report.reason.str.startswith(('impossible', 'loss exceeds')).any():
+            assert not possible
+            seen['impossible'] += 1
+        seen['possible'] += possible
+    assert seen['impossible'] > 0 or seen['possible'] == 40
+    assert seen['possible'] > 0 or share == .15
+
+
+def test_a_class_reported_impossible_cannot_be_met_even_when_the_others_are_missed():
+    rng = np.random.default_rng(2)
+    n_checked = 0
+    for _ in range(60):
+        lulc = rng.integers(1, 5, (5, 5))
+        ha = np.round(rng.uniform(.5, 1, (5, 5)), 2)
+        layers = rng.random((4, 5, 5)) * (rng.random((4, 5, 5)) < .25)
+        request = balanced_request(rng, lulc, 4, np.ones(1), share=.8) * .75
+        _, report = allocate(request, lulc, layers, ha=ha)
+        for row in report[report.reason == 'impossible with these scores and requests'].itertuples():
+            assert not can_be_met_in_whole_cells(request, lulc, layers > 0, ha, row.tolerance_ha, only=row.class_id - 1)
+            n_checked += 1
+    assert n_checked > 20
+
+
+AREA_STEP = np.vstack([np.ones((10, 20)), np.full((10, 20), .6)])
+
+
+@pytest.fixture
+def two_areas():
+    """Class 1 and 2 and 4 on 1.0 ha cells, class 3 on 0.6 ha cells, as in the audit that found the two cases below."""
+    lulc = np.ones((20, 20), dtype=np.int64)
+    lulc[5], lulc[6:10], lulc[10:] = 2, 4, 3
+    return lulc
+
+
+@pytest.mark.parametrize('rule', RULES)
+def test_a_request_too_small_to_place_does_not_stop_the_hectares_of_the_others(two_areas, rule):
+    """Class 2 scores zero everywhere and asks for less than one cell. 100 cells of class 3 to class 1 meet every class."""
+    coefficients = np.zeros((4, 4))
+    coefficients[[0, 2, 3], 0] = 1
+    projected, report = allocate([60., .8, -60.8, 0.], two_areas, np.ones((4, 20, 20)), rule, coefficients, ha=AREA_STEP)
+    assert report.met.all() and ((projected == 1) & (two_areas == 3)).sum() == 100
+
+
+@pytest.mark.parametrize('rule', RULES)
+def test_a_small_class_that_cannot_pay_does_not_stop_the_hectares_of_the_others(two_areas, rule):
+    """Class 4 has 2 ha that may change and is asked for 5. Class 3 still loses its 60 and only the shortfall is reported."""
+    valid = np.ones((20, 20), np.int64)
+    valid[6:10] = 0
+    valid[6, :2] = 1
+    layers = np.random.default_rng(0).uniform(.1, 1, (4, 20, 20))
+    _, report = allocate([65., 0., -60., -5.], two_areas, layers, rule, valid=valid, ha=AREA_STEP)
+    by_class = report.set_index('class_id')
+    assert by_class.residual_ha[3] == pytest.approx(0, abs=1) and by_class.residual_ha[1] == pytest.approx(-3, abs=1)
+    assert by_class.reason.to_dict() == {1: 'impossible with these scores and requests', 2: '', 3: '', 4: 'loss exceeds the land that may change'}
+
+
+def test_a_real_impossibility_next_to_a_minor_one_is_not_confused(two_areas):
+    """Class 2 may take nothing at all: its own request is impossible, and so is the part of class 3 that only class 2 could take."""
+    coefficients = np.zeros((4, 4))
+    coefficients[[0, 2, 3], 0] = 1
+    _, report = allocate([40., 20., -60., 0.], two_areas, np.ones((4, 20, 20)), 'proportional_repaired', coefficients, ha=AREA_STEP)
+    by_class = report.set_index('class_id')
+    assert by_class.met.to_dict() == {1: True, 2: False, 3: False, 4: True}
+    assert set(by_class.reason[[2, 3]]) == {'impossible with these scores and requests'}
+
+
+def test_requests_that_are_met_alone_but_not_together():
+    """Two classes may only take the same 8 cells, and each asks for 6 of them."""
+    lulc = np.repeat([1, 2, 3, 4], 16).reshape(8, 8)
+    layers = np.zeros((4, 8, 8))
+    layers[:2, 4] = [[1.], [2.]]
+    _, report = allocate([6., 6., -12., 0.], lulc, layers)
+    assert report.set_index('class_id').reason.to_dict() == {
+        1: '', 2: 'impossible together with the other requests', 3: 'impossible with these scores and requests', 4: ''}
 
 
 @pytest.mark.parametrize('seed', range(6))
@@ -245,3 +340,48 @@ def test_gains_shrink_in_proportion_when_the_losing_class_cannot_pay(square, lim
         valid[4] = 0
     projected, _ = allocate([24, 8, -32, 0], lulc, layers, 'proportional', valid=valid)
     assert (projected[lulc == 3] == 1).sum() == (12 if limit == 'stock' else 6) and (projected[lulc == 3] == 2).sum() == (4 if limit == 'stock' else 2)
+
+
+def make_uneven_case(seed, lowest, highest):
+    """Random map, strongly unequal cell areas and patchy scores. Classes 3 and 4 lose lowest to highest of their land to classes 1 and 2."""
+    rng = np.random.default_rng(seed)
+    size = 6 if seed % 2 else 10
+    lulc, ha = rng.integers(1, 5, (size, size)), np.round(rng.uniform(.1, 1, (size, size)), 2)
+    layers = rng.random((4, size, size)) * (rng.random((4, size, size)) < rng.choice([.3, .6, 1]))
+    request = np.zeros(4)
+    request[2:] = -areas(lulc, 4, ha)[2:] * rng.uniform(lowest, highest, 2)
+    request[:2] = -request.sum() * rng.dirichlet([1, 1])
+    return request, lulc, layers, ha
+
+
+def test_more_passes_never_give_a_larger_error():
+    n_improved = 0
+    for seed in range(60):
+        request, lulc, layers, ha = make_uneven_case(seed, .1, .9)
+        errors = []
+        for max_passes in range(1, 8):
+            _, report = seals_utils.allocate_net_change(request[:, None, None], lulc, layers, np.eye(4), np.full(4, 2), np.ones(lulc.shape, np.int64),
+                                                        np.arange(1, 5), ha, 'proportional', max_passes)
+            errors.append(report.residual_ha.abs().max())
+        assert np.all(np.diff(errors) <= 1e-9), seed
+        n_improved += errors[-1] < errors[0] - 1e-9
+    assert n_improved > 10
+
+
+def test_requests_near_the_whole_stock_are_mostly_met_and_never_called_impossible_when_they_are_not():
+    """Whole cells of unequal size near the whole stock are a packing problem, which the procedure does not solve exactly. A miss must say so."""
+    n_possible, n_met = 0, 0
+    for seed in range(150):
+        request, lulc, layers, ha = make_uneven_case(seed, .85, 1.02)
+        _, report = allocate(request, lulc, layers, ha=ha)
+        if can_be_met_in_whole_cells(request, lulc, layers > 0, ha, report.tolerance_ha.iloc[0]):
+            n_possible += 1
+            n_met += report.met.all()
+            assert report.loc[~report.met, 'reason'].str.endswith('not shown impossible').all(), seed
+    assert n_possible > 10 and n_met >= .9 * n_possible
+
+
+def test_unknown_layer_types_raise(square):
+    lulc, layers = square
+    with pytest.raises(NameError):
+        allocate([1, -1, 0, 0], lulc, layers, types=np.array([2, 2, 2, 3]))
