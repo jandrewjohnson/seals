@@ -2426,6 +2426,41 @@ def save_provenance(provenance_path, sources, settings):
     with open(provenance_path, 'w') as f:
         json.dump({'sources': {key: describe_file_identity(path) for key, path in sources.items()}, 'settings': settings}, f, indent=2)
 
+def check_regional_targets(summary, year, must_be_met, tolerance_ha):
+    """Judge a regional transition summary against its targets, from the table alone, so a cached table is judged the same way.
+
+    A region and class meets its target when its realized net change is within one pixel (tolerance_ha in the table, the
+    largest pixel in the region) plus tolerance_ha of the intended net change. The verdict is recomputed from those columns,
+    not read from target_met, so a table saved by a permissive run or an older version is judged by the same rule.
+
+    Args:
+        summary (pandas.DataFrame): regional_transitions_summary.csv as written by regional_transitions.
+        year (int): named in the messages.
+        must_be_met (bool): raise instead of logging a warning when a target is missed or cannot be checked.
+        tolerance_ha (float): the numerical tolerance added to the one-pixel tolerance.
+
+    Raises:
+        NameError: if must_be_met and a target is missed, or the table lacks the columns needed to check it.
+    """
+    needed = ['region_id', 'class_label', 'realized_minus_intended_ha', 'tolerance_ha']
+    absent = [c for c in needed if c not in summary.columns]
+    if absent:
+        message = 'regional_transitions: the summary for ' + str(year) + ' lacks ' + ', '.join(absent) + ', so its targets cannot be checked'
+        if must_be_met:
+            raise NameError(message + ', and regional_targets_must_be_met is set.')
+        hb.log('WARNING: ' + message)
+        return
+    met = ~(summary['realized_minus_intended_ha'].abs() > summary['tolerance_ha'] + tolerance_ha)
+    missed = summary[~met]
+    if not len(missed):
+        return
+    message = 'regional_transitions: ' + str(len(missed)) + ' region and class targets missed by more than one pixel in ' + str(year) + ': ' + \
+        ', '.join('region %d %s %+.3f ha' % (r, label, d)
+                  for r, label, d in zip(missed['region_id'], missed['class_label'], missed['realized_minus_intended_ha']))
+    if must_be_met:
+        raise NameError(message)
+    hb.log('WARNING: ' + message)
+
 def prepare_allocation_coefficients(p, df, calibration_parameters_path):
     """Make a read coefficient table the one this run allocates with: check its class scheme, rebuild the presence
     constraints for this scenario and point every layer at this run's own files.

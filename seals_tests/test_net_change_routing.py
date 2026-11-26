@@ -96,6 +96,64 @@ def test_a_missed_regional_target_stops_the_run_when_asked(tmp_path, run_net, mo
         run_net(str(tmp_path), 'proportional', routed=False)
 
 
+
+@pytest.fixture
+def audit_mode(monkeypatch):
+    """Sets regional_targets_must_be_met on every audit call from mode['strict'], so one test can switch it between runs."""
+    from seals import seals_main
+    audit = seals_main.regional_transitions
+    mode = {'strict': True}
+
+    def wrapped(p):
+        p.regional_targets_must_be_met = mode['strict']
+        return audit(p)
+    wrapped.__name__ = 'regional_transitions'
+    monkeypatch.setattr(seals_main, 'regional_transitions', wrapped)
+    return mode
+
+
+def audit_summary(root):
+    return os.path.join(root, *routing.YEAR_DIR, 'regional_transitions', 'regional_transitions_summary.csv')
+
+
+def test_a_strict_rerun_rejects_the_same_cached_failure_again(tmp_path, run_net, audit_mode):
+    """The first strict run saves its tables and provenance, then raises. Rerunning unchanged reuses those tables and must raise again."""
+    root = str(tmp_path)
+    with pytest.raises(NameError, match='region 1 cropland -4.000 ha'):
+        run_net(root, 'proportional', routed=False)
+    stamp = os.stat(audit_summary(root)).st_mtime_ns
+    with pytest.raises(NameError, match='region 1 cropland -4.000 ha'):
+        run_net(root, 'proportional', routed=False)
+    assert os.stat(audit_summary(root)).st_mtime_ns == stamp          # judged again from the cached table, not recomputed
+
+
+def test_a_strict_run_rejects_a_failure_a_permissive_run_cached(tmp_path, run_net, audit_mode):
+    root = str(tmp_path)
+    audit_mode['strict'] = False
+    _, summary, _ = run_net(root, 'proportional', routed=False)
+    assert not summary['target_met'].all()
+    stamp = os.stat(audit_summary(root)).st_mtime_ns
+    audit_mode['strict'] = True
+    with pytest.raises(NameError, match='region 1 cropland -4.000 ha'):
+        run_net(root, 'proportional', routed=False)
+    assert os.stat(audit_summary(root)).st_mtime_ns == stamp
+
+
+def test_a_cached_success_is_reused_and_still_passes_strict(tmp_path, run_net, audit_mode):
+    root = str(tmp_path)
+    run_net(root, 'proportional', routed=True)
+    stamp = os.stat(audit_summary(root)).st_mtime_ns
+    _, summary, _ = run_net(root, 'proportional', routed=True)
+    assert os.stat(audit_summary(root)).st_mtime_ns == stamp and summary['target_met'].all()
+
+
+def test_strict_mode_refuses_a_summary_it_cannot_check():
+    """A table without the one-pixel tolerance (an older version's) passes with a warning when permissive and raises when strict."""
+    old = pd.DataFrame({'region_id': [1], 'class_label': ['cropland'], 'realized_minus_intended_ha': [0.0]})
+    seals_utils.check_regional_targets(old, 2018, False, 1e-6)
+    with pytest.raises(NameError, match='lacks tolerance_ha, so its targets cannot be checked'):
+        seals_utils.check_regional_targets(old, 2018, True, 1e-6)
+
 @pytest.mark.parametrize('rule', RULES)
 def test_protected_othernat_is_left_unchanged(tmp_path, run_net, rule):
     lulc, layer = routing.protected_top_othernat()
@@ -130,3 +188,21 @@ def test_the_tile_function_needs_a_rule_and_returns_what_allocation_writes(tmp_p
     after, placed, changed = seals_utils.allocate_net_change_for_tile(*args, 'proportional', str(tmp_path / 'r.csv'))
     assert changed.sum() == 3 and placed[0].sum() == 3 and placed[1].sum() == 0 and np.array_equal(changed, after != lulc)
     assert list(pd.read_csv(tmp_path / 'r.csv', encoding='utf-8-sig')['class_label']) == ['a', 'b']
+
+
+@pytest.mark.parametrize('rule', RULES)
+def test_fractional_requests_every_cell_may_round_away_are_refused_for_the_region(rule):
+    """40 coarse cells each ask cropland +0.3 ha from OtherNat on 1 ha pixels. Each cell is within its own one-pixel tolerance and placing
+    nothing, so every cell reports met, yet the region asked 12 ha and got none. The regional check judges the summed residual and refuses.
+    The sums here come from the allocator's own report, not from regional_transitions over a 40-cell region."""
+    start = np.full((4, 40), 2, dtype=np.int64)
+    signed = np.stack([np.full((2, 20), 0.3), np.full((2, 20), -0.3)])
+    after, report = seals_utils.allocate_net_change(signed, start, np.ones((1, 4, 40)), np.ones((2, 1)), np.array([2]), np.ones((4, 40), dtype=np.int64),
+                                                    np.array([1, 2]), np.ones((4, 40)), rule)
+    assert report['met'].all() and int((after == 1).sum()) == 0
+    residual = report.groupby('class_id')['residual_ha'].sum()
+    summary = pd.DataFrame({'region_id': [1, 1], 'class_label': ['cropland', 'othernat'], 'realized_minus_intended_ha': [residual[1], residual[2]],
+                            'tolerance_ha': [1.0, 1.0]})
+    assert residual[1] == pytest.approx(-12.0)
+    with pytest.raises(NameError, match='region 1 cropland -12.000 ha'):
+        seals_utils.check_regional_targets(summary, 2018, True, 1e-6)

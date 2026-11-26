@@ -1924,6 +1924,9 @@ def regional_transitions(p):
     hb.create_directories(p.cur_dir)
     provenance_path = os.path.join(p.cur_dir, 'regional_transitions_provenance.json')
     if seals_utils.reuse_outputs_if_inputs_unchanged('regional_transitions', provenance_path, outputs, sources, settings):
+        # The cached tables are reused, but whether they pass is judged again, so a strict run never accepts a failure a permissive run saved.
+        summary = pd.read_csv(p.regional_transitions_summary_path, encoding='utf-8-sig')
+        seals_utils.check_regional_targets(summary, p.year, getattr(p, 'regional_targets_must_be_met', False), settings['tolerance_ha'])
         return p
 
     allowed = seals_utils.read_allowed_transitions(rules_path, class_labels) if rules_path else None
@@ -1967,8 +1970,12 @@ def regional_transitions(p):
         transitions, summary = seals_utils.summarize_regional_transitions(matrix, stock_before, stock_after, intended, class_labels, allowed,
                                                                           settings['tolerance_ha'], settings['relative_tolerance'])
     except NameError as error:
-        # An audit must not stop the years that follow: say what went wrong, write no tables and let the run go on.
-        hb.log('regional_transitions: WARNING, no tables written for ' + str(p.year) + ' because ' + str(error))
+        # An audit must not stop the years that follow: say what went wrong, write no tables and let the run go on. A strict run
+        # cannot accept targets it could not check, so it stops.
+        message = 'regional_transitions: no tables written for ' + str(p.year) + ' because ' + str(error)
+        if getattr(p, 'regional_targets_must_be_met', False):
+            raise NameError(message + '. The targets could not be checked, and regional_targets_must_be_met is set.')
+        hb.log('WARNING: ' + message)
         return p
     summary['nodata_changed_ha'] = summary['region_id'].map(lambda r: float(nodata_changed[r]))
     # Each region must meet its target to within one pixel, so pixels missed in many coarse cells cannot hide behind each cell passing.
@@ -1980,13 +1987,7 @@ def regional_transitions(p):
     transitions.to_csv(p.regional_transitions_path, encoding='utf-8-sig', index=False)
     summary.to_csv(p.regional_transitions_summary_path, encoding='utf-8-sig', index=False)
     seals_utils.save_provenance(provenance_path, sources, settings)
-    missed = summary[~summary['target_met']]
-    if len(missed):
-        message = 'regional_transitions: ' + str(len(missed)) + ' region and class targets missed by more than one pixel in ' + str(p.year) + ': ' + \
-            ', '.join('region %d %s %+.3f ha' % (r, label, d) for r, label, d in zip(missed['region_id'], missed['class_label'], missed['realized_minus_intended_ha']))
-        if getattr(p, 'regional_targets_must_be_met', False):
-            raise NameError(message)
-        hb.log('WARNING: ' + message)
+    seals_utils.check_regional_targets(summary, p.year, getattr(p, 'regional_targets_must_be_met', False), settings['tolerance_ha'])
     return p
 
 def allocation_zones(p):
