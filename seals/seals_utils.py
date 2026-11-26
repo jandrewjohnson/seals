@@ -3362,3 +3362,26 @@ def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, v
             rows.append({'coarse_row': r, 'coarse_col': c, 'class_id': int(i), 'initial_ha': initial[k], 'requested_ha': request[k], 'final_ha': final[k],
                          'residual_ha': final[k] - initial[k] - request[k], 'tolerance_ha': tolerance, 'met': bool(met[k]), 'reason': reasons[k]})
     return projected, pd.DataFrame(rows)
+
+def allocate_net_change_for_tile(coarse_change_3d, lulc, layers_3d, coefficients, layer_types, valid_mask, class_ids, class_labels, ha, from_to_rule,
+                                 report_path):
+    """allocate_net_change for one allocation tile, in the form the allocation task writes, and its report saved beside the tile.
+
+    Args:
+        coarse_change_3d (array): (n_changing_classes, coarse rows, coarse cols) net hectares, as the allocation task reads them.
+        coefficients (array): (n_changing_classes, n_layers).
+        class_ids, class_labels: the changing classes, in the order of coarse_change_3d.
+        from_to_rule (str): see allocate_net_change. There is no default.
+        report_path (str): where the report is written, with a class_label column added.
+
+    Returns:
+        tuple: the map, a (n_changing_classes, rows, cols) array that is 1 where the class was placed, and an array that is 1 where any class was.
+    """
+    if from_to_rule is None:
+        raise NameError('allocation_method net_change needs p.net_change_from_to_rule, proportional or proportional_repaired.')
+    projected, report = allocate_net_change(coarse_change_3d, lulc, layers_3d, coefficients, layer_types, valid_mask, class_ids, ha, from_to_rule)
+    report.insert(3, 'class_label', [class_labels[list(class_ids).index(i)] for i in report['class_id']])
+    report.to_csv(report_path, encoding='utf-8-sig', index=False)
+    changed = projected != lulc
+    placed = np.stack([(changed & (projected == i)).astype(np.int64) for i in class_ids])
+    return projected, placed, changed.astype(np.int64)

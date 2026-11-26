@@ -82,6 +82,12 @@ def set_advanced_options(p):
     # goes on it. Allowing it leads to a greater amount of the requested allocation
     # happening, but it can lead to funnylooking total-flip cells.
     p.allow_contracting = 0
+    # 'gridded' places positive coarse change only, with seals_allocation_gridded_input. 'net_change' places gains and losses together with
+    # seals_utils.allocate_net_change and needs p.net_change_from_to_rule, which has no default: the split of losses among gains is a choice.
+    p.allocation_method = 'gridded'
+    p.net_change_from_to_rule = None
+    # When True, regional_transitions stops the run where a region misses a GTAP target by more than one pixel. It always reports it.
+    p.regional_targets_must_be_met = False
 
     # Change how many generations of training to allow. A generation is an exhaustive search so relatievely few generations are required to get to a point
     # where no more improvements can be found.

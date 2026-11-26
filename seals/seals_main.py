@@ -1873,7 +1873,9 @@ def regional_transitions(p):
     regional_transitions_summary.csv (per region and class: before and after stock, unchanged, gross gain and loss,
     realized net, the intended net (the coarse budget as given, before any adjacent routing), and the difference). Row
     sums must equal the starting stock and column sums the produced stock; if they do not, or a map holds a class id
-    with no label, it logs a warning and writes no tables for that year, and the run goes on. Donor violations are
+    with no label, it logs a warning and writes no tables for that year, and the run goes on. The summary also gives the
+    routed coarse budget, a tolerance of one pixel (the region's largest) and whether the target is met; a missed target
+    is logged, and stops the run when p.regional_targets_must_be_met is True. Donor violations are
     reported only when explicit rules are given
     in p.regional_transitions_allowed_path; none are assumed. It reads maps and reports; it changes nothing.
     """
@@ -1890,6 +1892,7 @@ def regional_transitions(p):
     # Intended change is the coarse budget as given, before any routing: adjacent_coarse_budgets keeps the original
     # directory in p.unrouted_coarse_change_dir when it points allocation at its routed rasters.
     routed_dir = p.projected_coarse_change_dir
+    routed_paths = seals_utils.projected_coarse_change_paths(p)
     p.projected_coarse_change_dir = getattr(p, 'unrouted_coarse_change_dir', None) or routed_dir
     change_paths = seals_utils.projected_coarse_change_paths(p)
     p.projected_coarse_change_dir = routed_dir
@@ -1910,6 +1913,7 @@ def regional_transitions(p):
     class_labels = list(p.all_class_labels)
     sources = {'lulc': lulc_path, 'ha_fine': p.aoi_ha_per_cell_fine_path, 'region_ids': region_ids_path}
     sources.update({'change_' + label: path for label, path in zip(p.changing_class_labels, change_paths)})
+    sources.update({'routed_' + label: path for label, path in zip(p.changing_class_labels, routed_paths) if path not in change_paths})
     sources.update({'tile_' + str(k): path for k, (_, path) in enumerate(after_tiles)})
     if rules_path:
         sources['allowed_transitions'] = rules_path
@@ -1929,6 +1933,9 @@ def regional_transitions(p):
     in_region = regions_coarse > 0
     intended = {label: np.bincount(regions_coarse[in_region], weights=hb.as_array(path).astype(np.float64)[in_region], minlength=n_regions + 1)
                 for label, path in zip(p.changing_class_labels, change_paths)}
+    routed = {label: np.bincount(regions_coarse[in_region], weights=hb.as_array(path).astype(np.float64)[in_region], minlength=n_regions + 1)
+              for label, path in zip(p.changing_class_labels, routed_paths)}
+    largest_pixel_ha = np.zeros(n_regions + 1)
     grid = hb.get_raster_info_hb(lulc_path)
     geotransform = grid['geotransform']
     n_cols, n_rows = grid['raster_size']
@@ -1950,6 +1957,8 @@ def regional_transitions(p):
             valid = (before != p.lulc_ndv) & (after != p.lulc_ndv)
             flipped = ((before != p.lulc_ndv) != (after != p.lulc_ndv)) & (region > 0)
             nodata_changed += np.bincount(region[flipped], weights=ha[flipped], minlength=n_regions + 1)
+            counted = valid & (region > 0)
+            np.maximum.at(largest_pixel_ha, region[counted], ha[counted])
             matrix += seals_utils.regional_transition_hectares(before, after, ha, region, valid, class_ids, n_regions)
             for k, class_id in enumerate(class_ids):
                 for stock, array in ((stock_before, before), (stock_after, after)):
@@ -1962,11 +1971,22 @@ def regional_transitions(p):
         hb.log('regional_transitions: WARNING, no tables written for ' + str(p.year) + ' because ' + str(error))
         return p
     summary['nodata_changed_ha'] = summary['region_id'].map(lambda r: float(nodata_changed[r]))
+    # Each region must meet its target to within one pixel, so pixels missed in many coarse cells cannot hide behind each cell passing.
+    summary['routed_net_ha'] = [float(routed[label][r]) if label in routed else np.nan for r, label in zip(summary['region_id'], summary['class_label'])]
+    summary['tolerance_ha'] = summary['region_id'].map(lambda r: float(largest_pixel_ha[r]))
+    summary['target_met'] = ~(summary['realized_minus_intended_ha'].abs() > summary['tolerance_ha'] + settings['tolerance_ha'])
     for table in (transitions, summary):
         table.insert(0, 'year', int(p.year))
     transitions.to_csv(p.regional_transitions_path, encoding='utf-8-sig', index=False)
     summary.to_csv(p.regional_transitions_summary_path, encoding='utf-8-sig', index=False)
     seals_utils.save_provenance(provenance_path, sources, settings)
+    missed = summary[~summary['target_met']]
+    if len(missed):
+        message = 'regional_transitions: ' + str(len(missed)) + ' region and class targets missed by more than one pixel in ' + str(p.year) + ': ' + \
+            ', '.join('region %d %s %+.3f ha' % (r, label, d) for r, label, d in zip(missed['region_id'], missed['class_label'], missed['realized_minus_intended_ha']))
+        if getattr(p, 'regional_targets_must_be_met', False):
+            raise NameError(message)
+        hb.log('WARNING: ' + message)
     return p
 
 def allocation_zones(p):
@@ -2798,23 +2818,33 @@ def allocation(passed_p=None):
             allow_contracting = np.int64(p.allow_contracting)
             # Strange choice, but the allocation function both calibrates AND RUNS the final projection using the calibration. If instead you want to
             # Run on precalibrated parameters, you have to reload coarse_change_3d.
-            overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots, output_change_arrays, change_happened = \
-                calibrate(projected_coarse_change_3d,
-                        lulc_baseline_array,
-                        spatial_layers_3d,
-                        generation_best_parameters,
-                        spatial_layer_function_types_1d,
-                        valid_mask_array,
-                        changing_class_indices_array,
-                        p.changing_class_labels,
-                        observed_lulc_array,
-                        hectares_per_grid_cell,
-                        p.cur_dir,
-                        p.cython_reporting_level,
-                        allow_contracting,
-                        p.loss_function_sigma,
-                        output_match_path=tile_match_path,
-                        call_string=p.call_string)
+            allocation_method = getattr(p, 'allocation_method', 'gridded')
+            if allocation_method == 'net_change':
+                # Net gains and net losses are placed together, with the allocator calibration uses. It ignores allow_contracting.
+                report_path = os.path.join(p.cur_dir, 'net_change_allocation_report.csv')
+                lulc_projected_array, output_change_arrays, change_happened = seals_utils.allocate_net_change_for_tile(
+                    projected_coarse_change_3d, lulc_baseline_array, spatial_layers_3d, generation_best_parameters, spatial_layer_function_types_1d,
+                    valid_mask_array, changing_class_indices_array, p.changing_class_labels, hectares_per_grid_cell, p.net_change_from_to_rule, report_path)
+            elif allocation_method != 'gridded':
+                raise NameError('allocation_method must be gridded or net_change, not ' + str(allocation_method))
+            else:
+                overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots, output_change_arrays, change_happened = \
+                    calibrate(projected_coarse_change_3d,
+                            lulc_baseline_array,
+                            spatial_layers_3d,
+                            generation_best_parameters,
+                            spatial_layer_function_types_1d,
+                            valid_mask_array,
+                            changing_class_indices_array,
+                            p.changing_class_labels,
+                            observed_lulc_array,
+                            hectares_per_grid_cell,
+                            p.cur_dir,
+                            p.cython_reporting_level,
+                            allow_contracting,
+                            p.loss_function_sigma,
+                            output_match_path=tile_match_path,
+                            call_string=p.call_string)
 
             # LEARNING POINT: GDAL silently fails to write if you have a file path too long. This happened below. Fix by enabling long-filepaths in OS.
 
