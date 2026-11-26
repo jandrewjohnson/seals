@@ -2426,18 +2426,21 @@ def save_provenance(provenance_path, sources, settings):
     with open(provenance_path, 'w') as f:
         json.dump({'sources': {key: describe_file_identity(path) for key, path in sources.items()}, 'settings': settings}, f, indent=2)
 
-def check_regional_targets(summary, year, must_be_met, tolerance_ha):
+def check_regional_targets(summary, year, must_be_met, tolerance_ha, target_labels=None):
     """Judge a regional transition summary against its targets, from the table alone, so a cached table is judged the same way.
 
     A region and class meets its target when its realized net change is within one pixel (tolerance_ha in the table, the
     largest pixel in the region) plus tolerance_ha of the intended net change. The verdict is recomputed from those columns,
-    not read from target_met, so a table saved by a permissive run or an older version is judged by the same rule.
+    not read from target_met, so a table saved by a permissive run or an older version is judged by the same rule. A row
+    with a target whose residual or tolerance is missing or not finite has not met it: it cannot pass by failing a comparison.
 
     Args:
         summary (pandas.DataFrame): regional_transitions_summary.csv as written by regional_transitions.
         year (int): named in the messages.
         must_be_met (bool): raise instead of logging a warning when a target is missed or cannot be checked.
         tolerance_ha (float): the numerical tolerance added to the one-pixel tolerance.
+        target_labels (list): the classes that have targets, the changing classes. When None, every row whose intended_net_ha is
+            given has one, or every row when the table has no intended_net_ha.
 
     Raises:
         NameError: if must_be_met and a target is missed, or the table lacks the columns needed to check it.
@@ -2450,13 +2453,23 @@ def check_regional_targets(summary, year, must_be_met, tolerance_ha):
             raise NameError(message + ', and regional_targets_must_be_met is set.')
         hb.log('WARNING: ' + message)
         return
-    met = ~(summary['realized_minus_intended_ha'].abs() > summary['tolerance_ha'] + tolerance_ha)
-    missed = summary[~met]
+    if target_labels is not None:
+        has_target = summary['class_label'].isin(list(target_labels)).to_numpy()
+    elif 'intended_net_ha' in summary.columns:
+        has_target = summary['intended_net_ha'].notna().to_numpy()
+    else:
+        has_target = np.ones(len(summary), dtype=bool)
+    residual = pd.to_numeric(summary['realized_minus_intended_ha'], errors='coerce').to_numpy(np.float64)
+    pixel = pd.to_numeric(summary['tolerance_ha'], errors='coerce').to_numpy(np.float64)
+    with np.errstate(invalid='ignore'):
+        met = np.isfinite(residual) & np.isfinite(pixel) & (np.abs(residual) <= pixel + tolerance_ha)
+    missed = summary[has_target & ~met]
     if not len(missed):
         return
-    message = 'regional_transitions: ' + str(len(missed)) + ' region and class targets missed by more than one pixel in ' + str(year) + ': ' + \
-        ', '.join('region %d %s %+.3f ha' % (r, label, d)
-                  for r, label, d in zip(missed['region_id'], missed['class_label'], missed['realized_minus_intended_ha']))
+    message = 'regional_transitions: ' + str(len(missed)) + ' region and class targets missed by more than one pixel or not checkable in ' + \
+        str(year) + ': ' + ', '.join('region %d %s %+.3f ha' % (r, label, d)
+                                     for r, label, d in zip(missed['region_id'], missed['class_label'],
+                                                            pd.to_numeric(missed['realized_minus_intended_ha'], errors='coerce')))
     if must_be_met:
         raise NameError(message)
     hb.log('WARNING: ' + message)
@@ -2902,6 +2915,116 @@ def capped_proportional_fill(demand, caps, capacity):
         given += give
         remaining -= give.sum()
     return given
+
+def round_budgets_to_whole_pixels(budgets, pixel_ha, region_ids, losable_pixels, receivable_pixels, any_receivable_pixels, gain_preference):
+    """Round each coarse cell's signed budgets to whole pixels so that each region's totals are kept, not lost cell by cell.
+
+    The net-change allocator places whole pixels in each coarse cell and accepts a cell within one pixel of its request, so a request
+    below a pixel in many cells is met in each cell and lost in the region. Here every budget becomes a whole number of the cell's pixels,
+    the floor or the ceiling of what it asked, so a cell moves at most one pixel per class from its budget. In each cell the pixels the
+    gaining classes take are exactly the pixels the losing classes give, a class never loses more pixels than it may lose there nor gains
+    more than it may take, and the gaining classes together gain no more than the land any of them may take.
+
+    Within those limits, which cells round up is chosen per region by two integer programs. The first keeps each class's regional total
+    as close as whole pixels allow: the sum over classes of the absolute difference, in hectares, between the rounded and the given
+    regional total. The second, among the roundings that are that close, rounds up where the budget was nearest the next pixel, then where
+    the class prefers to gain (gain_preference) or holds more pixels it may lose, then in the cell listed first. The from-to split inside
+    a cell is not chosen here: the allocator's own rule does that.
+
+    A pixel's hectares are the cell's mean, as the allocator converts hectares to pixels, so where pixels of one cell differ in area the
+    pixels the allocator picks can differ from the mean, and the realized regional total can then still differ from the rounded one.
+
+    Args:
+        budgets (ndarray): (n_classes, rows, cols) signed hectares per class and coarse cell, each cell balanced.
+        pixel_ha (ndarray): (rows, cols) mean hectares of the pixels that may change in each cell.
+        region_ids (ndarray): (rows, cols) integer region ids; 0 is no region.
+        losable_pixels (ndarray): (n_classes, rows, cols) pixels of each class some gaining class may take.
+        receivable_pixels (ndarray): (n_classes, rows, cols) pixels each class may take.
+        any_receivable_pixels (ndarray): (rows, cols) pixels any gaining class may take, each counted once.
+        gain_preference (ndarray): (n_classes, rows, cols) each class's preference for gaining in a cell, >= 0.
+
+    Returns:
+        dict: 'budgets' (n_classes, rows, cols) the rounded hectares, 'pixels' the same in whole pixels, and 'residual'
+            (n_classes, n_regions + 1) the rounded minus the given regional total in hectares.
+
+    Raises:
+        NameError: if a cell does not balance, a cell with no open pixel has a budget, or no rounding fits the limits.
+    """
+    from scipy.optimize import milp, LinearConstraint, Bounds
+    budgets = np.asarray(budgets, dtype=np.float64)
+    n = budgets.shape[0]
+    regions = np.asarray(region_ids).astype(np.int64)
+    pixels = np.zeros(budgets.shape, dtype=np.int64)
+    residual = np.zeros((n, int(regions.max(initial=0)) + 1))
+    for region in [int(r) for r in np.unique(regions) if r > 0]:
+        rows, cols = np.nonzero(regions == region)
+        area = pixel_ha[rows, cols].astype(np.float64)
+        given = budgets[:, rows, cols]
+        if np.any((area <= 0) & np.any(given != 0, axis=0)):
+            raise NameError('Region ' + str(region) + ' has a budget in a coarse cell with no pixel that may change.')
+        exact = np.divide(given, area, out=np.zeros_like(given), where=area > 0)
+        if np.abs(exact.sum(axis=0)).max(initial=0.0) > 1e-6:
+            raise NameError('Region ' + str(region) + ': a coarse cell gains more pixels than it loses, so it cannot be rounded to whole pixels.')
+        floor = np.floor(exact + 1e-9)
+        fraction = exact - floor
+        free = fraction > 1e-9
+        k_of, c_of = np.nonzero(free)
+        n_free = len(k_of)
+        if n_free == 0:
+            pixels[:, rows, cols] = floor.astype(np.int64)
+            residual[:, region] = (floor * area).sum(axis=1) - given.sum(axis=1)
+            continue
+        lower, upper = np.zeros(n_free), np.ones(n_free)
+        losable, receivable = losable_pixels[:, rows, cols], receivable_pixels[:, rows, cols]
+        for v, (k, c) in enumerate(zip(k_of, c_of)):
+            if exact[k, c] > 0 and floor[k, c] + 1 > receivable[k, c]:
+                upper[v] = 0
+            if exact[k, c] < 0 and -floor[k, c] > losable[k, c]:
+                lower[v] = 1
+        fixed_over = ((exact > 0) & (floor > receivable)) | ((exact < 0) & (-floor - free > losable))
+        if np.any(fixed_over) or np.any(lower > upper):
+            raise NameError('Region ' + str(region) + ': rounding a budget to whole pixels needs more pixels than a cell may give or take.')
+        # Variables: one 0/1 per budget that may round up, then one hectare deviation per class.
+        n_cells = len(rows)
+        balance = np.zeros((n_cells, n_free + n))
+        balance[c_of, np.arange(n_free)] = 1
+        gaining = exact > 0
+        shared = np.zeros((n_cells, n_free + n))
+        shared[c_of[gaining[k_of, c_of]], np.flatnonzero(gaining[k_of, c_of])] = 1
+        shared_room = any_receivable_pixels[rows, cols] - np.where(gaining, floor, 0).sum(axis=0)
+        given_total = given.sum(axis=1)
+        floor_total = (floor * area).sum(axis=1)
+        deviation = np.zeros((n, n_free + n))
+        deviation[k_of, np.arange(n_free)] = area[c_of]
+        above, below = deviation.copy(), -deviation
+        above[np.arange(n), n_free + np.arange(n)] = -1
+        below[np.arange(n), n_free + np.arange(n)] = -1
+        constraints = [LinearConstraint(balance, -floor.sum(axis=0), -floor.sum(axis=0)),
+                       LinearConstraint(shared, -np.inf, shared_room),
+                       LinearConstraint(above, -np.inf, given_total - floor_total),
+                       LinearConstraint(below, -np.inf, floor_total - given_total)]
+        integrality = np.concatenate([np.ones(n_free), np.zeros(n)])
+        bounds = Bounds(np.concatenate([lower, np.zeros(n)]), np.concatenate([upper, np.full(n, np.inf)]))
+        options = {'mip_rel_gap': 0.0}
+        closest = milp(np.concatenate([np.zeros(n_free), np.ones(n)]), constraints=constraints, integrality=integrality, bounds=bounds,
+                       options=options)
+        if not closest.success:
+            raise NameError('Region ' + str(region) + ': no rounding to whole pixels fits the cells\' limits (' + closest.message + ').')
+        # Ties: nearest the next pixel first, then the preferred cell, then the cell listed first. The tie terms sum to less than 1e-6.
+        preference = np.where(exact > 0, gain_preference[:, rows, cols], losable)[k_of, c_of]
+        rank = np.empty(n_free)
+        rank[np.lexsort((c_of, -preference))] = np.arange(n_free)
+        cost = np.concatenate([1.0 - 2.0 * fraction[k_of, c_of] + 1e-6 * rank / n_free, np.zeros(n)])
+        keep = LinearConstraint(np.concatenate([np.zeros(n_free), np.ones(n)])[None], -np.inf, closest.fun + 1e-7 * max(1.0, abs(closest.fun)))
+        nearest = milp(cost, constraints=constraints + [keep], integrality=integrality, bounds=bounds, options=options)
+        if not nearest.success:
+            raise NameError('Region ' + str(region) + ': rounding to whole pixels failed (' + nearest.message + ').')
+        up = np.zeros(exact.shape)
+        up[k_of, c_of] = np.round(nearest.x[:n_free])
+        rounded = (floor + up).astype(np.int64)
+        pixels[:, rows, cols] = rounded
+        residual[:, region] = (rounded * area).sum(axis=1) - given_total
+    return {'budgets': pixels * pixel_ha[None].astype(np.float64), 'pixels': pixels, 'residual': residual}
 
 def route_residual_to_adjacent_cells(targets, capacity, region_ids, weights, neighborhood, zero_weight_cells, class_capacity=None):
     """Keep each coarse cell's expansion targets where they fit, and move only the excess to nearby cells of its region.

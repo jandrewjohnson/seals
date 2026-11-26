@@ -206,3 +206,87 @@ def test_fractional_requests_every_cell_may_round_away_are_refused_for_the_regio
     assert residual[1] == pytest.approx(-12.0)
     with pytest.raises(NameError, match='region 1 cropland -12.000 ha'):
         seals_utils.check_regional_targets(summary, 2018, True, 1e-6)
+
+
+@pytest.mark.parametrize('rule', RULES)
+def test_rounding_to_whole_pixels_per_region_places_the_fractional_demand(rule):
+    """The same 40 cells, rounded per region first: 12 cells take one pixel each, and the allocator then places all 12 ha."""
+    start = np.full((4, 40), 2, dtype=np.int64)
+    signed = np.stack([np.full((2, 20), 0.3), np.full((2, 20), -0.3)])
+    room = np.full((2, 2, 20), 4)
+    whole = seals_utils.round_budgets_to_whole_pixels(signed, np.ones((2, 20)), np.ones((2, 20), int), room, room, np.full((2, 20), 4),
+                                                      np.ones((2, 2, 20)))
+    assert np.abs(whole['pixels']).max() == 1 and whole['pixels'][0].sum() == 12 and np.abs(whole['residual']).max() < 1e-9
+    after, report = seals_utils.allocate_net_change(whole['budgets'], start, np.ones((1, 4, 40)), np.ones((2, 1)), np.array([2]),
+                                                    np.ones((4, 40), dtype=np.int64), np.array([1, 2]), np.ones((4, 40)), rule)
+    assert int((after == 1).sum()) == 12 and report['met'].all()
+
+
+def rounding(budgets, area, losable=4, receivable=4, preference=None):
+    budgets = np.asarray(budgets, dtype=np.float64)
+    n, rows, cols = budgets.shape
+    room = lambda v: np.broadcast_to(np.asarray(v), (n, rows, cols)).astype(np.int64)
+    return seals_utils.round_budgets_to_whole_pixels(budgets, np.asarray(area, dtype=np.float64), np.ones((rows, cols), int), room(losable),
+                                                     room(receivable), np.full((rows, cols), 4 * n),
+                                                     np.ones((n, rows, cols)) if preference is None else np.asarray(preference, dtype=np.float64))
+
+
+def test_rounding_keeps_each_class_total_with_unequal_pixels_and_gains_sharing_one_cell_loss():
+    """Cropland and grassland +0.3 ha each from OtherNat -0.6 ha in 20 cells whose pixels are 1, 1.25, 1.5 or 1.75 ha. Each cell's gains are
+    paid by its own losses in whole pixels, and each class's total is kept as closely as whole pixels of those areas allow."""
+    area = np.tile([1.0, 1.25, 1.5, 1.75], 5)[None]
+    budgets = np.stack([np.full((1, 20), 0.3), np.full((1, 20), 0.3), np.full((1, 20), -0.6)])
+    whole = rounding(budgets, area)
+    assert (whole['pixels'].sum(axis=0) == 0).all()
+    assert np.allclose(whole['budgets'].sum(axis=(1, 2)), [6.0, 6.0, -12.0])        # 6 ha = a sum of these pixel areas, so kept exactly
+    assert np.abs(whole['pixels'][:2] - budgets[:2] / area).max() < 1 and np.abs(whole['pixels'][2] - budgets[2] / area).max() < 1
+
+
+def test_a_total_whole_pixels_cannot_reach_is_kept_within_a_pixel_and_reported():
+    """Three cells of 1.5 ha pixels ask cropland +0.5 ha each: 1.5 ha is one pixel, kept exactly. Asking +0.6 ha each, 1.8 ha, is one pixel
+    with 0.3 ha reported as residual, never a silently smaller demand."""
+    budgets = np.stack([np.full((1, 3), 0.6), np.full((1, 3), -0.6)])
+    whole = rounding(budgets, np.full((1, 3), 1.5))
+    assert whole['pixels'][0].sum() == 1 and whole['residual'][0, 1] == pytest.approx(-0.3)
+
+
+def test_rounding_up_only_where_the_class_may_take_land():
+    """Cropland may take no pixel in the first two of four cells. The extra pixels the region needs round up in the cells that can take them."""
+    budgets = np.stack([np.full((1, 4), 0.5), np.full((1, 4), -0.5)])
+    receivable = np.array([[[0, 0, 4, 4]], [[4, 4, 4, 4]]])
+    whole = rounding(budgets, np.ones((1, 4)), receivable=receivable)
+    assert whole['pixels'][0].tolist() == [[0, 0, 1, 1]] and whole['pixels'][1].tolist() == [[0, 0, -1, -1]]
+
+
+def test_rounding_refuses_what_the_cells_cannot_give():
+    """OtherNat asks to lose 2.5 pixels in a cell where 1 may be lost: neither rounding fits, and nothing is shrunk to make it."""
+    budgets = np.stack([np.full((1, 2), 2.5), np.full((1, 2), -2.5)])
+    with pytest.raises(NameError, match='more pixels than a cell may give or take'):
+        rounding(budgets, np.ones((1, 2)), losable=1)
+
+
+def test_equal_remainders_round_up_in_the_preferred_cell_then_the_first_listed():
+    """The smallest case the inputs leave open: two equal cells each ask half a pixel, so one pixel goes to one of them. Neither the budgets nor
+    the from-to rule say which. The preference for gaining decides, and the cell listed first when preferences are equal too."""
+    budgets = np.stack([np.full((1, 2), 0.5), np.full((1, 2), -0.5)])
+    assert rounding(budgets, np.ones((1, 2)))['pixels'][0].tolist() == [[1, 0]]
+    assert rounding(budgets, np.ones((1, 2)), preference=np.array([[[1.0, 2.0]], [[1.0, 1.0]]]))['pixels'][0].tolist() == [[0, 1]]
+
+
+def test_a_target_whose_residual_is_not_a_number_is_not_met():
+    """NaN fails every comparison, so a check that counts only rows 'above the tolerance' would pass it. Missing or infinite residuals and
+    tolerances of a class with a target fail; a class without a target (water) is not judged."""
+    table = pd.DataFrame({'region_id': [1, 1, 1, 1], 'class_label': ['cropland', 'forest', 'othernat', 'water'],
+                          'realized_minus_intended_ha': [np.nan, 0.0, np.inf, np.nan], 'tolerance_ha': [1.0, np.nan, 1.0, 1.0],
+                          'intended_net_ha': [4.0, 0.0, -4.0, np.nan]})
+    with pytest.raises(NameError, match='3 region and class targets.*region 1 cropland \\+nan ha, region 1 forest \\+0.000 ha, region 1 othernat \\+inf'):
+        seals_utils.check_regional_targets(table, 2018, True, 1e-6, LABELS)
+    with pytest.raises(NameError, match='3 region and class targets'):
+        seals_utils.check_regional_targets(table, 2018, True, 1e-6)        # rows judged by intended_net_ha when no labels are given
+
+
+def test_one_region_cannot_offset_another():
+    table = pd.DataFrame({'region_id': [1, 2], 'class_label': ['cropland', 'cropland'], 'realized_minus_intended_ha': [3.0, -3.0],
+                          'tolerance_ha': [1.0, 1.0], 'intended_net_ha': [4.0, 4.0]})
+    with pytest.raises(NameError, match='region 1 cropland \\+3.000 ha, region 2 cropland -3.000 ha'):
+        seals_utils.check_regional_targets(table, 2018, True, 1e-6, LABELS)
