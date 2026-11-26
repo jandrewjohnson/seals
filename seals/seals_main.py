@@ -2524,6 +2524,9 @@ def allocation(passed_p=None):
             # that the previous year lulc will not always be there. The logic below finds the most recent LULC map that
             # exists, reverting to the key_base_year if needed.
             previous_year_dir = p.cur_dir.replace('\\', '/').replace('/' + str(p.year) + '/', '/' + str(p.previous_year) + '/')
+            # The directory of the earlier year whose map this year starts from. Its cumulative_change_happened locks pixels, so the
+            # map and the lock always come from the same accepted year. None means the base map, which locks nothing.
+            accepted_year_dir = None
             if p.previous_year in p.lulc_simplified_paths: # Then it is the base year
 
                 # On the first year, we need to clip from the AOI-wide LULC to the current processing tile.
@@ -2550,10 +2553,13 @@ def allocation(passed_p=None):
                 previous_year_filename = 'lulc_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + p.exogenous_label + '_' + p.climate_label + '_' + p.model_label + '_' + p.counterfactual_label + '_' + str(p.previous_year) + '.tif'
                 tile_starting_lulc_path = os.path.join(previous_year_dir, previous_year_filename)
 
+                if hb.path_exists(tile_starting_lulc_path):
+                    accepted_year_dir = previous_year_dir
                 # If the previous year didnt change, then there wont be a file there. In that case, we search for the previous year that DID change.
-                if not hb.path_exists(tile_starting_lulc_path):
+                # Only years before this one count: this year's or a later year's map from an earlier run is not history yet.
+                else:
                     found_it = False
-                    reversed_years = p.years.copy()
+                    reversed_years = [y for y in p.years if int(y) < int(p.year)]
                     reversed_years.reverse()
 
                     for test_year in reversed_years:
@@ -2562,6 +2568,7 @@ def allocation(passed_p=None):
                         try_path = os.path.join(test_year_dir, test_year_filename)
                         if hb.path_exists(try_path):
                             tile_starting_lulc_path = try_path
+                            accepted_year_dir = test_year_dir
                             found_it = True
                             break
                     # if you still cant find it, just use the starting year
@@ -2806,8 +2813,11 @@ def allocation(passed_p=None):
             hb.debug('p.loss_function_sigma', type(p.loss_function_sigma), p.loss_function_sigma)
             hb.debug('p.call_string', type(p.call_string), p.call_string)
 
-            previous_cumulative_change_happened_path = os.path.join(previous_year_dir, 'cumulative_change_happened.tif')
-            if hb.path_exists(previous_cumulative_change_happened_path):
+            if accepted_year_dir is not None:
+                previous_cumulative_change_happened_path = os.path.join(accepted_year_dir, 'cumulative_change_happened.tif')
+                if not hb.path_exists(previous_cumulative_change_happened_path):
+                    raise NameError('allocation starts ' + str(p.year) + ' from ' + tile_starting_lulc_path + ' but its lock, ' +
+                                    previous_cumulative_change_happened_path + ', is missing, so pixels changed before could change again.')
                 previous_cumulative_change_happened_array = hb.as_array(previous_cumulative_change_happened_path)
                 valid_mask_array = np.where(previous_cumulative_change_happened_array == 1, 0, valid_mask_array)
             else:
@@ -2861,18 +2871,17 @@ def allocation(passed_p=None):
             #     if not hb.path_exists(lulc_baseline_path):
             #         hb.save_array_as_geotiff(lulc_baseline_array, lulc_baseline_path, tile_match_path, projection_override=generated_projection, ndv=255, data_type=1, compress=True, verbose=False)
 
+            # The map above was just recomputed, so every mask below is written again from this pass, never kept from an earlier one.
             if p.output_writing_level >= 1:
                 change_year_path = os.path.join(p.cur_dir, 'change_year.tif')
-                if not hb.path_exists(change_year_path):
-                    change_year_array = np.zeros(lulc_projected_array.shape, dtype=np.int64)
-                    for c, class_id in enumerate(p.changing_class_indices):
-                        change_year_array += np.where(output_change_arrays[c] == 1, p.year, 0)
-                    hb.save_array_as_geotiff(change_year_array, change_year_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
+                change_year_array = np.zeros(lulc_projected_array.shape, dtype=np.int64)
+                for c, class_id in enumerate(p.changing_class_indices):
+                    change_year_array += np.where(output_change_arrays[c] == 1, p.year, 0)
+                hb.save_array_as_geotiff(change_year_array, change_year_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
 
             if p.output_writing_level >= 1:
                 change_happened_path = os.path.join(p.cur_dir, 'change_happened.tif')
-                if not hb.path_exists(change_happened_path):
-                    hb.save_array_as_geotiff(change_happened, change_happened_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
+                hb.save_array_as_geotiff(change_happened, change_happened_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
 
             if p.output_writing_level >= 5:
                 for i, label in enumerate(p.changing_class_labels):
@@ -2886,40 +2895,38 @@ def allocation(passed_p=None):
 
             # This is the one other required written file because it is used in the next iteration.
             cumulative_change_happened_path = os.path.join(p.cur_dir, 'cumulative_change_happened.tif')
-            if not hb.path_exists(cumulative_change_happened_path):
-                updated_cumulative_change_happened = np.where(change_happened == 1, 1, previous_cumulative_change_happened_array)
-                hb.save_array_as_geotiff(updated_cumulative_change_happened, cumulative_change_happened_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
+            updated_cumulative_change_happened = np.where(change_happened == 1, 1, previous_cumulative_change_happened_array)
+            hb.save_array_as_geotiff(updated_cumulative_change_happened, cumulative_change_happened_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
+            if p.output_writing_level >= 5:
+                validation_dir = os.path.join(p.cur_dir, 'validation')
+                hb.create_directories(validation_dir)
+                from hazelbean.calculation_core import \
+                    aspect_ratio_array_functions
 
-                if p.output_writing_level >= 5:
-                    validation_dir = os.path.join(p.cur_dir, 'validation')
-                    hb.create_directories(validation_dir)
-                    from hazelbean.calculation_core import \
-                        aspect_ratio_array_functions
+                # import upscale_retaining_sum
+                for c, class_label in enumerate(p.changing_class_labels):
+                    projected_recoarsening_path = os.path.join(validation_dir, class_label + '_allocated_prop.tif')
+                    hb.create_directories(projected_recoarsening_path)
+                    if not hb.path_exists(projected_recoarsening_path):
+                        target_value = p.changing_class_indices[c]
 
-                    # import upscale_retaining_sum
-                    for c, class_label in enumerate(p.changing_class_labels):
-                        projected_recoarsening_path = os.path.join(validation_dir, class_label + '_allocated_prop.tif')
-                        hb.create_directories(projected_recoarsening_path)
-                        if not hb.path_exists(projected_recoarsening_path):
-                            target_value = p.changing_class_indices[c]
+                        upscale_factor = int(p.coarse_resolution / p.fine_resolution)
 
-                            upscale_factor = int(p.coarse_resolution / p.fine_resolution)
+                        was_class = np.where(lulc_baseline_array == target_value, 1, 0).astype(np.float64)
+                        is_class = np.where(lulc_projected_array == target_value, 1, 0).astype(np.float64)
 
-                            was_class = np.where(lulc_baseline_array == target_value, 1, 0).astype(np.float64)
-                            is_class = np.where(lulc_projected_array == target_value, 1, 0).astype(np.float64)
-
-                            was_class_coarse = aspect_ratio_array_functions.upscale_retaining_sum(was_class, upscale_factor)
-                            is_class_coarse = aspect_ratio_array_functions.upscale_retaining_sum(is_class, upscale_factor)
-                            hectares_per_grid_cell_upscaled = aspect_ratio_array_functions.upscale_using_mean(hectares_per_grid_cell, upscale_factor)
-                            net = is_class_coarse - was_class_coarse
-                            net_ha = net * hectares_per_grid_cell_upscaled
+                        was_class_coarse = aspect_ratio_array_functions.upscale_retaining_sum(was_class, upscale_factor)
+                        is_class_coarse = aspect_ratio_array_functions.upscale_retaining_sum(is_class, upscale_factor)
+                        hectares_per_grid_cell_upscaled = aspect_ratio_array_functions.upscale_using_mean(hectares_per_grid_cell, upscale_factor)
+                        net = is_class_coarse - was_class_coarse
+                        net_ha = net * hectares_per_grid_cell_upscaled
 
 
-                            hb.save_array_as_geotiff(net_ha, projected_recoarsening_path, block_ha_per_cell_coarse_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
+                        hb.save_array_as_geotiff(net_ha, projected_recoarsening_path, block_ha_per_cell_coarse_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
 
 
 
-                # seals_utils.calc_observed_lulc_change_for_two_lulc_paths(previous_year_path, lulc_projected_path, block_ha_per_cell_coarse_path, p.changing_class_indices, validation_dir)
+            # seals_utils.calc_observed_lulc_change_for_two_lulc_paths(previous_year_path, lulc_projected_path, block_ha_per_cell_coarse_path, p.changing_class_indices, validation_dir)
 
 
 
