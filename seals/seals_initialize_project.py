@@ -86,6 +86,10 @@ def set_advanced_options(p):
     # seals_utils.allocate_net_change and needs p.net_change_from_to_rule, which has no default: the split of losses among gains is a choice.
     p.allocation_method = 'gridded'
     p.net_change_from_to_rule = None
+    # Experimental, off by default and not signed off: with net_change, adjacent_coarse_budgets rounds the routed budgets to whole pixels
+    # per region (seals_utils.round_budgets_to_whole_pixels, two integer programs per region). It uses each cell's mean pixel, so it does
+    # not conserve realized hectares where the pixels a class changes differ in area from that mean.
+    p.whole_pixel_rounding_experimental = False
     # When True, regional_transitions stops the run where a region misses a GTAP target by more than one pixel. It always reports it.
     p.regional_targets_must_be_met = False
 

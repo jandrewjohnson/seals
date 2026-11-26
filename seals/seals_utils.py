@@ -2931,8 +2931,10 @@ def round_budgets_to_whole_pixels(budgets, pixel_ha, region_ids, losable_pixels,
     the class prefers to gain (gain_preference) or holds more pixels it may lose, then in the cell listed first. The from-to split inside
     a cell is not chosen here: the allocator's own rule does that.
 
-    A pixel's hectares are the cell's mean, as the allocator converts hectares to pixels, so where pixels of one cell differ in area the
-    pixels the allocator picks can differ from the mean, and the realized regional total can then still differ from the rounded one.
+    Experimental and not signed off. A pixel's hectares are the cell's mean, as the allocator converts hectares to pixels, so where pixels of
+    one cell differ in area the pixels the allocator picks can differ from the mean, and the realized regional total can then differ from the
+    rounded one by more than a pixel. The constraint matrices are dense, cells by fractional budgets, so memory grows with the square of a
+    region's fractional cells.
 
     Args:
         budgets (ndarray): (n_classes, rows, cols) signed hectares per class and coarse cell, each cell balanced.

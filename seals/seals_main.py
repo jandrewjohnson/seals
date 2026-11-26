@@ -1744,9 +1744,11 @@ def adjacent_coarse_budgets(p):
     afterwards. These are necessary conditions only: no joint assignment of pixels to
     competing gainers is solved, and the allocator still takes losses by rank.
 
-    With allocation_method net_change, the routed budgets are then rounded to whole pixels per region by
-    seals_utils.round_budgets_to_whole_pixels, because that allocator places whole pixels and accepts each cell within one,
-    so sub-pixel budgets would otherwise be met in every cell and lost in the region. The table gives both totals.
+    Experimental, only with allocation_method net_change and p.whole_pixel_rounding_experimental: the routed budgets are then
+    rounded to whole pixels per region by seals_utils.round_budgets_to_whole_pixels, because that allocator places whole pixels
+    and accepts each cell within one, so sub-pixel budgets can be met in every cell and lost in the region. The rounding uses
+    each cell's mean pixel, so it does not conserve realized hectares where the changed pixels differ from that mean; the
+    regional audit judges the maps. The table gives both totals.
 
     Writes one routed raster per class, named as allocation expects, and adjacent_coarse_budgets.csv per region and
     class: coarse input, routed budget, gain and loss left unplaced, and gain above the land the class may take in its
@@ -1791,7 +1793,7 @@ def adjacent_coarse_budgets(p):
                 'layer_names': layer_names, 'layer_coefficients': layer_coefficients.tolist(),
                 'neighborhood': getattr(p, 'adjacency_neighborhood', 'queen'),
                 'zero_weight_cells': getattr(p, 'adjacency_zero_weight_cells', 'after_positive'), 'tolerance_ha': 1e-6,
-                'whole_pixels': getattr(p, 'allocation_method', 'gridded') == 'net_change'}
+                'whole_pixels': getattr(p, 'allocation_method', 'gridded') == 'net_change' and bool(getattr(p, 'whole_pixel_rounding_experimental', False))}
     hb.create_directories(p.cur_dir)
     provenance_path = os.path.join(p.cur_dir, 'adjacent_coarse_budgets_provenance.json')
     reuse = seals_utils.reuse_outputs_if_inputs_unchanged('adjacent_coarse_budgets', provenance_path, routed_paths + [p.adjacent_coarse_budgets_path],

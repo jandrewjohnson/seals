@@ -54,7 +54,7 @@ def scenario_years(p):
             'cur_dir_parent_dir': [os.path.join(p.cur_dir, *SCENARIO, str(y)) for y in years]}
     return p
 
-def run(root, budgets_by_year, rule=None, routed=False, strict=False, ha=None, lulc=None, layer=None, regions=None):
+def run(root, budgets_by_year, rule=None, routed=False, strict=False, ha=None, lulc=None, layer=None, regions=None, whole_pixels=False):
     """Run the real tasks for every year in budgets_by_year, in order, reusing whatever an earlier run left in root.
 
     With rule None the run has no regions and allocates with the gridded kernel. With a from-to rule it allocates with allocation_method
@@ -113,6 +113,7 @@ def run(root, budgets_by_year, rule=None, routed=False, strict=False, ha=None, l
         p.regional_projections_input_path = demand_path      # an existing file, so allocation_zones reads regional_change_dir
         p.regional_change_dir = paths['regional_change_dir']
         p.allocation_method, p.net_change_from_to_rule = 'net_change', rule
+        p.whole_pixel_rounding_experimental = whole_pixels
         p.regional_targets_must_be_met = strict
         check = p.add_iterator(seals_main.regional_demand_feasibility, parent=iterator, creates_dir=False, skip_existing=0)
         if routed:
@@ -315,7 +316,8 @@ def test_fractional_demand_shared_by_two_classes_on_unequal_pixels_is_kept_for_t
     with pytest.raises(NameError, match='region 1 cropland \\+3.100 ha.*region 1 grassland -2.400 ha'):
         run(unrounded, {2018: fractional_shared()}, rule=rule, strict=True, ha=SHARED_HA, lulc=SHARED_LULC, regions=ONE_REGION)
     root = str(tmp_path / 'rounded')
-    run(root, {2018: fractional_shared()}, rule=rule, routed=True, strict=True, ha=SHARED_HA, lulc=SHARED_LULC, regions=ONE_REGION)
+    run(root, {2018: fractional_shared()}, rule=rule, routed=True, strict=True, ha=SHARED_HA, lulc=SHARED_LULC, regions=ONE_REGION,
+        whole_pixels=True)
     assert_targets_met_on_the_maps(root, 2018, [], fractional_shared(), ONE_REGION)
     table = pd.read_csv(os.path.join(year_dir(root, 2018), 'adjacent_coarse_budgets', 'adjacent_coarse_budgets.csv'),
                         encoding='utf-8-sig').set_index(['region_id', 'class_label'])
@@ -323,3 +325,32 @@ def test_fractional_demand_shared_by_two_classes_on_unequal_pixels_is_kept_for_t
     after = read(root, 2018, TILE.format(2018))
     changed = (after != base(root)).reshape(2, 4, 2, 4).sum(axis=(1, 3))
     assert changed.sum() == 4 and ((after == 2).sum(), (after == 3).sum()) == (2, 2)
+
+@pytest.mark.parametrize('rule', RULES)
+def test_routed_fractional_demand_without_the_experimental_rounding_is_refused(tmp_path, rule):
+    """Rounding is opt-in. Routed but not rounded, the sub-pixel requests are lost cell by cell and the strict audit refuses the region."""
+    with pytest.raises(NameError, match='region 1 cropland \\+3.100 ha.*region 1 grassland -2.400 ha'):
+        run(str(tmp_path), {2018: fractional_shared()}, rule=rule, routed=True, strict=True, ha=SHARED_HA, lulc=SHARED_LULC, regions=ONE_REGION)
+
+# Within each cell the losing class sits on smaller pixels than the cell's mean: rows of forest on 1.3 ha pixels over rows of OtherNat on 0.7 ha.
+AREA_LULC = np.tile(np.repeat([4, 5], 2), 2)[:, None].repeat(8, axis=1).astype(np.int32)
+AREA_HA = np.where(AREA_LULC == 4, 1.3, 0.7)
+
+def two_pixels_per_cell():
+    budgets = no_change()
+    budgets['cropland'], budgets['othernat'] = np.full((2, 2), 2.0), np.full((2, 2), -2.0)
+    return budgets
+
+@pytest.mark.parametrize('whole_pixels', [False, True])
+@pytest.mark.parametrize('rule', RULES)
+def test_mean_area_pixels_do_not_conserve_hectares_where_the_donor_is_smaller_and_the_audit_refuses(tmp_path, rule, whole_pixels):
+    """Each cell asks cropland +2 ha from OtherNat. Its mean pixel is 1 ha, so 2 ha is 2 pixels whether or not it is rounded, and every cell
+    is met within its 1.3 ha pixel taking 2 OtherNat pixels of 0.7 ha. The region gets 5.6 of 8 ha. Read from the map, that is more than a
+    pixel short, and the strict audit refuses it: rounding to the mean pixel does not conserve realized hectares."""
+    root = str(tmp_path)
+    with pytest.raises(NameError, match='region 1 cropland -2.400 ha'):
+        run(root, {2018: two_pixels_per_cell()}, rule=rule, routed=True, strict=True, ha=AREA_HA, lulc=AREA_LULC, regions=ONE_REGION,
+            whole_pixels=whole_pixels)
+    realized = raster_net_change(root, 2018, [], ONE_REGION)
+    assert realized[(1, 'cropland')] == pytest.approx(5.6) and realized[(1, 'othernat')] == pytest.approx(-5.6)
+    assert realized[(1, 'forest')] == 0.0
