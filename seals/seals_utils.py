@@ -1,4 +1,4 @@
-import logging, os, math, sys, json, glob
+import itertools, logging, os, math, sys, json, glob
 from osgeo import gdal
 import numpy as np
 import scipy
@@ -3092,3 +3092,273 @@ def placement_constraint_layers(p, calibration_path, task_name):
     if missing:
         raise NameError(task_name + ' cannot run ' + str(p.year) + ' without the constraint layers: ' + ', '.join(missing))
     return layer_names, layer_paths, layer_coefficients
+
+def apportion_whole_cells(areas, n_cells):
+    """Whole cells per class, in proportion to areas and summing to n_cells. Largest remainders first, then the larger area, then the class listed first."""
+    areas = np.asarray(areas, dtype=np.float64)
+    if n_cells == 0 or areas.sum() <= 0:
+        return np.zeros(len(areas), dtype=np.int64)
+    exact = areas / areas.sum() * n_cells
+    cells = np.floor(exact).astype(np.int64)
+    order = np.lexsort((np.arange(len(areas)), -areas, -np.round(exact - cells, 9)))
+    cells[order[:n_cells - cells.sum()]] += 1
+    return cells
+
+def split_losses_among_gains(loss_cells, gain_cells):
+    """From-to cells with every row sum equal to loss_cells and every column sum equal to gain_cells, each pair in proportion to both.
+
+    Whole cells are given first. The cells left over go to the pairs with the largest remainders, as long as both classes still need one.
+    Equal remainders go to the larger pair, then to the pair listed first.
+
+    Args:
+        loss_cells (array): cells each class gives up, 0 for a class that does not shrink.
+        gain_cells (array): cells each class gains, with the same total. No class may both gain and lose.
+
+    Returns:
+        array: (n_classes, n_classes) whole cells from the row class to the column class.
+    """
+    loss_cells, gain_cells = np.asarray(loss_cells, dtype=np.int64), np.asarray(gain_cells, dtype=np.int64)
+    total = loss_cells.sum()
+    if total != gain_cells.sum() or np.any((loss_cells > 0) & (gain_cells > 0)):
+        raise NameError('Gains and losses must have the same total, and no class may be in both.')
+    if total == 0:
+        return np.zeros((len(loss_cells), len(loss_cells)), dtype=np.int64)
+    exact = np.outer(loss_cells, gain_cells) / total
+    flows = np.floor(exact + 1e-9).astype(np.int64)
+    rows, columns = loss_cells - flows.sum(axis=1), gain_cells - flows.sum(axis=0)
+    remainder = np.round(exact - flows, 9).ravel()
+    order = np.lexsort((np.arange(len(remainder)), -exact.ravel(), -remainder))
+    # One round can leave more than one cell due between the same pair.
+    while rows.any():
+        for pair in order:
+            i, j = divmod(int(pair), len(loss_cells))
+            if rows[i] > 0 and columns[j] > 0:
+                flows[i, j] += 1
+                rows[i] -= 1
+                columns[j] -= 1
+    return flows
+
+def placeable_flows(loss_cells, gain_cells, preferred, group_donor, group_can_become, group_size):
+    """The from-to cells nearest to preferred that can be placed, among those that place the most cells.
+
+    Cells of one donor class that can become the same classes form a group. The largest placement is found first, then, at that size, the smallest
+    total deviation from preferred. Where several solutions are equally near, the solver picks one, so this can depend on class order.
+
+    Args:
+        preferred (array): (n_classes, n_classes) from-to cells to stay near.
+        group_donor (array): class position of each group.
+        group_can_become (array): (n_groups, n_classes) True where the group's cells may become the class.
+        group_size (array): cells in each group.
+
+    Returns:
+        tuple: (n_classes, n_classes) whole cells, and the largest number of cells any assignment can place.
+    """
+    from scipy.optimize import linprog
+    n = len(loss_cells)
+    pairs = [(g, j) for g in range(len(group_size)) for j in range(n) if group_can_become[g, j] and loss_cells[group_donor[g]] > 0 and gain_cells[j] > 0]
+    if not pairs:
+        return np.zeros((n, n), dtype=np.int64), 0
+    donor = np.array([group_donor[g] for g, _ in pairs])
+    group, receiver = np.array([g for g, _ in pairs]), np.array([j for _, j in pairs])
+    limits = np.vstack([group == g for g in range(len(group_size))] + [donor == i for i in range(n)] + [receiver == j for j in range(n)]).astype(float)
+    bounds = np.concatenate([group_size, loss_cells, gain_cells]).astype(float)
+    largest = int(round(-linprog(-np.ones(len(pairs)), A_ub=limits, b_ub=bounds, method='highs').fun))
+    # Deviations above and below preferred for each from-to pair follow the placement variables.
+    n_pairs = n * n
+    flow_of = np.zeros((n_pairs, len(pairs)))
+    flow_of[donor * n + receiver, np.arange(len(pairs))] = 1
+    cost = np.concatenate([np.zeros(len(pairs)), np.ones(2 * n_pairs)])
+    equal = np.vstack([np.hstack([flow_of, -np.eye(n_pairs), np.eye(n_pairs)]), np.concatenate([np.ones(len(pairs)), np.zeros(2 * n_pairs)])])
+    solution = linprog(cost, A_ub=np.hstack([limits, np.zeros((len(limits), 2 * n_pairs))]), b_ub=bounds, A_eq=equal,
+                       b_eq=np.concatenate([preferred.ravel().astype(float), [largest]]), method='highs')
+    flows = flow_of @ solution.x[:len(pairs)]
+    if np.abs(flows - np.round(flows)).max() > 1e-6:
+        raise NameError('The solver returned a split that is not in whole cells.')
+    return np.round(flows).astype(np.int64).reshape(n, n), largest
+
+def suitability_scores(layers_3d, coefficients, layer_types):
+    """The scores both allocation kernels rank by: additive layers summed (type 2), then multiplicative layers applied (type 1)."""
+    if not np.isin(layer_types, (1, 2)).all():
+        raise NameError('layer_types must be 1 (multiplicative) or 2 (additive).')
+    scores = np.tensordot(coefficients[:, layer_types == 2], layers_3d[layer_types == 2], axes=1)
+    for k in np.flatnonzero(layer_types == 1):
+        scores *= 1.0 - (1.0 - coefficients[:, k])[:, None, None] * layers_3d[k]
+    return scores
+
+def group_cells_by_donor_and_eligibility(start, valid, class_ids, eligible):
+    """Cells of one class that may become the same classes are interchangeable when only numbers or areas matter.
+
+    Returns:
+        tuple: class position of each group, (n_groups, n_classes) whether it may become each class, and the group of each cell, -1 where a cell may not change.
+    """
+    n = len(class_ids)
+    movable = np.array([(start == i) & (valid == 1) for i in class_ids])
+    codes = (eligible * (2 ** np.arange(n))[:, None, None]).sum(axis=0)
+    position = np.where(movable.any(axis=0), movable.argmax(axis=0), -1)
+    inside = position >= 0
+    groups, labels = np.unique(np.stack([position, codes])[:, inside], axis=1, return_inverse=True)
+    group_of_cell = np.full(start.shape, -1)
+    group_of_cell[inside] = labels.ravel()
+    return groups[0], (groups[1][:, None] // (2 ** np.arange(n))) % 2 == 1, group_of_cell
+
+def find_impossible_requests(request, tolerance, donor, can_become, group_ha):
+    """Which classes no whole-cell net allocation can meet, shown by a relaxation that lets every cell be split.
+
+    Only losing classes give land, only gaining classes take it, and no class moves further than its request plus the tolerance. What the relaxation cannot
+    reach, whole cells cannot reach either. What it can reach may still be out of reach in whole cells.
+
+    Args:
+        request (array): net hectares per class, gains positive.
+        tolerance (float): hectares a class may miss by and still be met.
+        donor (array): class position of each group of interchangeable cells.
+        can_become (array): (n_groups, n_classes) whether the group may become the class.
+        group_ha (array): hectares of each group.
+
+    Returns:
+        tuple: (n_classes,) True where the class cannot be met whatever the others get, and whether the classes cannot all be met together.
+    """
+    from scipy.optimize import linprog
+    n = len(request)
+    pairs = [(g, j) for g in range(len(donor)) for j in range(n) if can_become[g, j] and request[donor[g]] < 0 and request[j] > 0]
+    size, moved = np.abs(request), np.zeros((n, len(pairs)))
+    for v, (g, j) in enumerate(pairs):
+        moved[donor[g], v] = moved[j, v] = 1
+    needed = np.maximum(size - tolerance, 0.0)
+    if not pairs:
+        return needed > 1e-9, bool((needed > 1e-9).any())
+    limits = np.vstack([np.array([[float(g == h) for g, _ in pairs] for h in range(len(donor))]), moved])
+    bounds = np.concatenate([group_ha, size + tolerance])
+    alone = np.array([needed[k] > 1e-9 and -linprog(-moved[k], A_ub=limits, b_ub=bounds, method='highs').fun < needed[k] - 1e-6 for k in range(n)])
+    together = linprog(np.zeros(len(pairs)), A_ub=np.vstack([limits, -moved]), b_ub=np.concatenate([bounds, 1e-6 - needed]), method='highs')
+    return alone, together.status == 2
+
+def place_net_change_in_cell(request, start, layers, coefficients, layer_types, valid, class_ids, area, donor, can_become, group_of_cell, from_to_rule,
+                             max_passes):
+    """Place one coarse cell's net request for allocate_net_change.
+
+    Returns:
+        tuple: the map, and whether the split asked for cells that could not be placed.
+    """
+    from seals import seals_cython_functions
+    n = len(class_ids)
+    tolerance = area[valid == 1].max(initial=0.0)
+    initial = np.array([area[start == i].sum() for i in class_ids])
+    movable = np.array([(start == i) & (valid == 1) for i in class_ids])
+    stock, stock_cells = np.array([area[m].sum() for m in movable]), movable.sum(axis=(1, 2))
+    loss, gain = np.minimum(np.maximum(-request, 0.0), stock), np.maximum(request, 0.0)
+    # Where the totals differ by more than a cell, the larger one is reduced in proportion and the difference is reported.
+    if loss.any() and gain.any() and abs(loss.sum() - gain.sum()) > tolerance:
+        total = min(loss.sum(), gain.sum())
+        loss, gain = loss * total / loss.sum(), gain * total / gain.sum()
+    target = gain - loss
+    best, best_error, best_short, seen = start, np.abs(target).max(initial=0.0), False, set()
+    if not (loss.any() and gain.any()):
+        return best, best_short
+    group_sizes = np.bincount(group_of_cell[group_of_cell >= 0], minlength=len(donor))
+    donor_ha, receiver_ha = np.full(n, area[valid == 1].mean()), np.full(n, area[valid == 1].mean())
+    for _ in range(max_passes):
+        loss_exact, gain_exact = loss / donor_ha, gain / receiver_ha
+        loss_cells = np.minimum(apportion_whole_cells(loss_exact, int(round((loss_exact.sum() + gain_exact.sum()) / 2))), stock_cells)
+        gain_cells = apportion_whole_cells(gain_exact, int(loss_cells.sum()))
+        flows = split_losses_among_gains(loss_cells, gain_cells)
+        if from_to_rule == 'proportional_repaired':
+            flows, _ = placeable_flows(loss_cells, gain_cells, flows, donor, can_become, group_sizes)
+        if flows.tobytes() in seen:
+            break
+        seen.add(flows.tobytes())
+        result = seals_cython_functions.seals_allocation_from_change_matrix(
+            flows[None, None].astype(np.float64), start, layers, coefficients, layer_types, valid, class_ids, area, '', 0.0, '')
+        change = np.array([area[result == i].sum() for i in class_ids]) - initial
+        error = np.abs(change - target).max()
+        if error < best_error or best is start:
+            best, best_error, best_short = result, error, bool((result != start).sum() < loss_cells.sum())
+        if error <= tolerance:
+            break
+        changed = result != start
+        if not changed.any():
+            break
+        # A class with nothing placed yet is counted with the cells that did change, so it does not distort the others.
+        for k, i in enumerate(class_ids):
+            taken, given = changed & (result == i), changed & (start == i)
+            receiver_ha[k] = area[taken if taken.any() else changed].mean()
+            donor_ha[k] = area[given if given.any() else changed].mean()
+    return best, best_short
+
+def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, valid_mask, class_ids, ha, from_to_rule, max_passes=15):
+    """Place net gains and net losses together, so each class ends every coarse cell at its area plus its request, and report what cannot be met.
+
+    The request says what each class gains or loses, not which class takes from which. from_to_rule supplies that. Cells are then chosen by
+    seals_allocation_from_change_matrix, the allocator calibration uses, so the eligibility, competition, tie and mask rules are its own. Only net change is
+    placed: a class that gains gives up no cell and a class whose request is zero is left alone. Whole cells are placed, so a coarse cell with
+    unequal cell areas is repeated with adjusted counts until every class is within its largest cell, at most max_passes times, and the pass
+    with the smallest error is kept.
+
+    from_to_rule:
+        'proportional': every gaining class takes from every losing class in proportion to its request.
+        'proportional_repaired': the same, changed as little as needed where the split, but not the totals, could not be placed. When several changes
+            are equally small, the solver picks one, so renaming the classes can change it.
+
+    Args:
+        signed_ha (array): (n_classes, coarse rows, coarse cols) net hectares, gains positive.
+        lulc (array): (rows, cols) start map.
+        layers_3d (array): (n_layers, rows, cols).
+        coefficients (array): (n_classes, n_layers), in the order of class_ids.
+        layer_types (array): 2 additive, 1 multiplicative.
+        valid_mask (array): 1 where a cell may change. Protected land is 0 and gives nothing.
+        class_ids (array): ids of the classes in the coefficients' order.
+        ha (array): (rows, cols) hectares of each cell.
+
+    Returns:
+        tuple: the map, and a DataFrame with one row per coarse cell and class. tolerance_ha is the coarse cell's largest valid cell. reason is given where a
+            class is not met. Shown to be impossible for any whole-cell net allocation with these scores and this mask: 'loss exceeds the land that may
+            change', 'impossible with these scores and requests' (the class itself), 'impossible together with the other requests'. The request's own
+            fault: 'request does not balance' (the classes on the larger side). Otherwise the procedure missed it and nothing shows that it is impossible:
+            'not placed by this split, not shown impossible' or 'whole cells, not shown impossible'.
+    """
+    if from_to_rule not in ('proportional', 'proportional_repaired'):
+        raise NameError('from_to_rule must be proportional or proportional_repaired, not ' + str(from_to_rule))
+    class_ids, layer_types = np.asarray(class_ids, dtype=np.int64), np.asarray(layer_types, dtype=np.int64)
+    lulc, valid_mask = np.asarray(lulc, dtype=np.int64), np.asarray(valid_mask, dtype=np.int64)
+    layers_3d, coefficients = np.asarray(layers_3d, dtype=np.float64), np.ascontiguousarray(coefficients, dtype=np.float64)
+    signed_ha, ha = np.asarray(signed_ha, dtype=np.float64), np.asarray(ha, dtype=np.float64)
+    if not (np.all(np.isfinite(signed_ha)) and np.all(np.isfinite(ha[valid_mask == 1]))):
+        raise NameError('Requests and cell areas must be finite.')
+    n, n_rows, n_cols = signed_ha.shape
+    resolution = lulc.shape[0] // n_rows
+    if lulc.shape != (n_rows * resolution, n_cols * resolution) or coefficients.shape != (len(class_ids), len(layers_3d)) or n != len(class_ids):
+        raise NameError('The map must hold a whole number of cells per coarse cell, with one request and one row of coefficients per class.')
+    scores = suitability_scores(layers_3d, coefficients, layer_types)
+    with np.errstate(invalid='ignore'):
+        eligible = (scores != 0) & (scores > -999999999.0) & (valid_mask == 1)
+    projected, rows = lulc.copy(), []
+    for r, c in itertools.product(range(n_rows), range(n_cols)):
+        block = np.s_[r * resolution:(r + 1) * resolution, c * resolution:(c + 1) * resolution]
+        blocks = (slice(None),) + block
+        start, valid, area, request = [np.ascontiguousarray(a) for a in (lulc[block], valid_mask[block], ha[block], signed_ha[:, r, c])]
+        donor, can_become, group_of_cell = group_cells_by_donor_and_eligibility(start, valid, class_ids, eligible[blocks])
+        result, short = place_net_change_in_cell(request, start, np.ascontiguousarray(layers_3d[blocks]), coefficients, layer_types, valid, class_ids, area,
+                                                 donor, can_become, group_of_cell, from_to_rule, max_passes)
+        projected[block] = result
+        tolerance = float(area[valid == 1].max(initial=0.0))
+        initial, final = [np.array([area[a == i].sum() for i in class_ids]) for a in (start, result)]
+        met = np.abs(final - initial - request) <= tolerance + 1e-6
+        reasons = [''] * n
+        if not met.all():
+            group_ha = np.array([area[group_of_cell == g].sum() for g in range(len(donor))])
+            stock = np.array([area[(start == i) & (valid == 1)].sum() for i in class_ids])
+            alone, together = find_impossible_requests(request, tolerance, donor, can_become, group_ha)
+            for k in np.flatnonzero(~met):
+                if -request[k] > stock[k] + tolerance:
+                    reasons[k] = 'loss exceeds the land that may change'
+                elif abs(request.sum()) > tolerance and request[k] * request.sum() > 0:
+                    reasons[k] = 'request does not balance'
+                elif alone[k]:
+                    reasons[k] = 'impossible with these scores and requests'
+                elif together:
+                    reasons[k] = 'impossible together with the other requests'
+                else:
+                    reasons[k] = ('not placed by this split' if short else 'whole cells') + ', not shown impossible'
+        for k, i in enumerate(class_ids):
+            rows.append({'coarse_row': r, 'coarse_col': c, 'class_id': int(i), 'initial_ha': initial[k], 'requested_ha': request[k], 'final_ha': final[k],
+                         'residual_ha': final[k] - initial[k] - request[k], 'tolerance_ha': tolerance, 'met': bool(met[k]), 'reason': reasons[k]})
+    return projected, pd.DataFrame(rows)
