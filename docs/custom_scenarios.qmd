@@ -69,9 +69,14 @@ without them, or a CSV without them, allocates as SEALS always has.
 - A column the CSV has is authoritative for every row, and a blank cell
   takes the default. Without the column, every row takes the value on `p`:
   the default, or what the run file sets after `initialize_project`.
-- `initialize_project` checks every row before anything runs. An unknown
-  value, or `net_change` without a from-to rule, stops the run with the row
-  and the accepted values.
+- One exception: a row that selects `net_change` in the CSV must give its
+  from-to rule in a `net_change_from_to_rule` column of the same CSV. A rule
+  the run file sets after `initialize_project` comes too late, because the
+  rows are checked inside it. A run file that sets both `allocation_method`
+  and the rule on `p`, with neither column in the CSV, works as before.
+- `initialize_project` checks every row, the first included, before anything
+  runs. An unknown value, or `net_change` without a from-to rule, stops the
+  run with the CSV file, the row and the accepted values.
 - Allocation maps are reused by filename, and the filename does not name
   these options. A run with changed options in a project directory that
   already holds maps reuses those maps. Change options in a fresh project

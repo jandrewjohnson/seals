@@ -138,6 +138,30 @@ def test_invalid_options_stop_the_run_at_initialization(tmp_path, monkeypatch, o
     with pytest.raises(NameError, match=message):
         initialize(str(tmp_path), [scenario_row('policy', **GRIDDED), scenario_row('bau', **options)], monkeypatch)
 
+@pytest.mark.parametrize('net_change_row', [1, 2])
+def test_csv_net_change_without_a_rule_column_stops_at_initialization(tmp_path, monkeypatch, net_change_row):
+    """The CSV selects net_change in its first or a later row but has no net_change_from_to_rule column. initialize_project stops, naming
+    the CSV, the row and the missing column, rather than defaulting a donor rule or waiting for a run-file setting it never reaches."""
+    rows = [scenario_row('policy', allocation_method='gridded'), scenario_row('bau', allocation_method='gridded')]
+    rows[net_change_row - 1]['allocation_method'] = 'net_change'
+    with pytest.raises(NameError, match='row ' + str(net_change_row) + r' .*scenarios\.csv needs a net_change_from_to_rule column'):
+        initialize(str(tmp_path), rows, monkeypatch)
+
+def test_with_method_and_rule_in_the_csv_omitted_flags_still_take_run_file_settings(tmp_path, monkeypatch):
+    """Partial columns: the CSV gives the method and rule per row and no flag columns, so the run file can still set the flags after
+    initialize_project, and they reach every child alongside each row's own method and rule."""
+    rows = [scenario_row('bau', allocation_method='net_change', net_change_from_to_rule='proportional'),
+            scenario_row('policy', allocation_method='gridded', net_change_from_to_rule='')]
+    p = initialize(str(tmp_path), rows, monkeypatch)
+    p.whole_pixel_rounding_experimental, p.regional_targets_must_be_met = 0, 'True'
+    records = execute(p)
+    assert records[('bau', 2020)] == records[('bau', 2030)] == ('net_change', 'proportional', False, True)
+    assert records[('policy', 2020)] == records[('policy', 2030)] == ('gridded', None, False, True)
+
+def test_an_error_in_the_first_row_names_the_csv(tmp_path, monkeypatch):
+    with pytest.raises(NameError, match=r'allocation_method in scenarios row 1 \(ssp2_rcp45_luh2-message_bau\) of .*scenarios\.csv must be one of'):
+        initialize(str(tmp_path), [scenario_row('bau', allocation_method='netchange'), scenario_row('policy')], monkeypatch)
+
 @pytest.mark.parametrize('value, expected', [(True, True), (False, False), (1, True), (0, False), (1.0, True), (0.0, False),
                                              ('True', True), ('false', False), ('FALSE', False), ('1', True), ('0', False),
                                              (np.bool_(True), True), (None, False), (float('nan'), False), ('', False)])

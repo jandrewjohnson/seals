@@ -33,6 +33,7 @@ def initialize_project(p):
     set_advanced_options(p)
     # Every row's allocator options are checked now, so a bad value or a net_change row without a from-to rule stops the run before it starts.
     seals_utils.check_scenario_allocation_options(p)
+    seals_utils.set_allocation_options(p)  # row 0's values, now known to be valid, resolved onto p
 
     # Derived attributes (resolutions, correspondence dicts, class indices) from the hydrated scenario row.
     seals_utils.set_derived_attributes(p)
@@ -94,12 +95,15 @@ def set_advanced_options(p):
     # - regional_targets_must_be_met: when True, regional_transitions stops the run where a region misses a GTAP target by more than one
     #   pixel. It always reports it.
     # A CSV column is authoritative for every row, and a blank cell takes the default. Without a column, every row takes the value set here,
-    # or what the run file sets on p after initialize_project. Flags accept True/False or 1/0. The row-0 values the CSV hydrated are kept.
+    # or what the run file sets on p after initialize_project. One exception: a CSV row that selects net_change must give its from-to rule
+    # in a net_change_from_to_rule column, because initialize_project checks it before a run file can set one. Flags accept True/False or
+    # 1/0. The row-0 values the CSV hydrated are kept, and initialize_project checks every row, row 0 included, against the CSV.
     columns = p.scenarios_df.columns if hasattr(p, 'scenarios_df') else []
     for name, default in seals_utils.ALLOCATION_OPTION_DEFAULTS.items():
         if name not in columns:
             setattr(p, name, default)
-    seals_utils.set_allocation_options(p, ' in scenarios row 1')
+    if not hasattr(p, 'scenarios_df'):
+        seals_utils.set_allocation_options(p)
 
     # Change how many generations of training to allow. A generation is an exhaustive search so relatievely few generations are required to get to a point
     # where no more improvements can be found.

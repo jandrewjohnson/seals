@@ -678,14 +678,20 @@ def check_scenario_allocation_options(p):
     """Validate the allocator options of every row of p.scenarios_df before anything runs.
 
     A column the CSV has is authoritative for every row, and a blank cell there takes the package default. An option the CSV has no
-    column for takes the value p carries (the default, or what the run file set), the same for every row."""
+    column for takes the value p carries (the default, or what the run file set), the same for every row. A row that selects net_change
+    must also give its from-to rule in the CSV: this runs inside initialize_project, before a run file could set one on p."""
     columns = [name for name in ALLOCATION_OPTION_DEFAULTS if name in p.scenarios_df.columns]
     for position, (_, row) in enumerate(p.scenarios_df.iterrows()):
         values = {name: getattr(p, name, None) for name in ALLOCATION_OPTION_DEFAULTS if name not in columns}
         values.update({name: hb.parse_attribute_value(p, name, row[name]) for name in columns})
         label = row['scenario_label'] if 'scenario_label' in row.index else row.get('counterfactual_label', '')
-        resolve_allocation_options(values, ' in scenarios row ' + str(position + 1) + ' (' + str(label) + ') of ' +
-                                   str(getattr(p, 'scenario_definitions_path', 'the scenarios CSV')))
+        where = ' in scenarios row ' + str(position + 1) + ' (' + str(label) + ') of ' + str(getattr(p, 'scenario_definitions_path', 'the scenarios CSV'))
+        if ('allocation_method' in columns and 'net_change_from_to_rule' not in columns and not _is_blank_option(values['allocation_method'])
+                and str(values['allocation_method']).strip() == 'net_change'):
+            raise NameError('allocation_method net_change' + where + ' needs a net_change_from_to_rule column in the same CSV, with ' +
+                            ' or '.join(NET_CHANGE_FROM_TO_RULES) + ' in that row. A rule set on p after initialize_project is not read for a '
+                            'method the CSV selects, and the split of losses among gains has no default.')
+        resolve_allocation_options(values, where)
 
 def set_derived_attributes(p):
 
