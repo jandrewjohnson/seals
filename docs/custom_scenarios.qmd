@@ -54,6 +54,30 @@ searches the project `input/` dir, then `base_data`, then the cloud bucket,
 downloading if needed. Always write them with **forward slashes**, on every
 platform.
 
+### Optional allocator columns
+
+Four optional columns choose the allocator for each scenario row. A row
+without them, or a CSV without them, allocates as SEALS always has.
+
+| Column | Values | Default |
+|---|---|---|
+| `allocation_method` | `gridded` or `net_change` | `gridded` |
+| `net_change_from_to_rule` | `proportional` or `proportional_repaired`; required with `net_change` | blank |
+| `whole_pixel_rounding_experimental` | `True`/`False` or `1`/`0`; experimental, only acts with `net_change` | `False` |
+| `regional_targets_must_be_met` | `True`/`False` or `1`/`0`; stops the run where a region misses its target | `False` |
+
+- A column the CSV has is authoritative for every row, and a blank cell
+  takes the default. Without the column, every row takes the value on `p`:
+  the default, or what the run file sets after `initialize_project`.
+- `initialize_project` checks every row before anything runs. An unknown
+  value, or `net_change` without a from-to rule, stops the run with the row
+  and the accepted values.
+- Allocation maps are reused by filename, and the filename does not name
+  these options. A run with changed options in a project directory that
+  already holds maps reuses those maps. Change options in a fresh project
+  directory (`run_mode='full'`, or a new `project_name`), or delete the
+  scenario's allocation outputs first.
+
 ### A note on `scenario_type`
 
 Three values appear in current files:

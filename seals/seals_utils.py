@@ -606,6 +606,87 @@ def assign_df_row_to_object_attributes(input_object, input_row):
             and scenario_type is not None and str(scenario_type) != 'baseline'):
         input_object.years = seals_years
 
+# The allocator options a scenarios CSV may set per row, with the values a row gets when its cell is blank or the column is absent.
+ALLOCATION_OPTION_DEFAULTS = {'allocation_method': 'gridded', 'net_change_from_to_rule': None,
+                              'whole_pixel_rounding_experimental': False, 'regional_targets_must_be_met': False}
+ALLOCATION_METHODS = ('gridded', 'net_change')
+NET_CHANGE_FROM_TO_RULES = ('proportional', 'proportional_repaired')
+
+def _is_blank_option(value):
+    if value is None:
+        return True
+    if isinstance(value, float) and np.isnan(value):
+        return True
+    return isinstance(value, str) and value.strip().lower() in ('', 'nan', 'none')
+
+def _parse_option_flag(name, value, where):
+    """True or False from a bool, 0 or 1, or the strings true, false, 1 and 0 in any case. Anything else stops the run."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, float, np.integer, np.floating)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in ('true', '1', '1.0', 'false', '0', '0.0'):
+        return value.strip().lower() in ('true', '1', '1.0')
+    raise NameError(name + where + ' must be True or False (or 1 or 0), not ' + repr(value) + '.')
+
+def resolve_allocation_options(values, where=''):
+    """Validate the allocator options and fill blanks with their defaults.
+
+    Args:
+        values (dict): option name to raw value. A missing name, None, NaN or an empty string takes the default in ALLOCATION_OPTION_DEFAULTS.
+        where (str): appended to error messages to say which scenario row or task the values came from.
+
+    Returns:
+        dict: every option in ALLOCATION_OPTION_DEFAULTS, with booleans as bool.
+
+    Raises:
+        NameError: an unknown allocation_method or from-to rule, a flag that is not true or false, or net_change without a from-to rule.
+    """
+    options = {}
+    for name, default in ALLOCATION_OPTION_DEFAULTS.items():
+        value = values.get(name)
+        options[name] = default if _is_blank_option(value) else value
+    method = str(options['allocation_method']).strip()
+    if method not in ALLOCATION_METHODS:
+        raise NameError('allocation_method' + where + ' must be one of ' + ', '.join(ALLOCATION_METHODS) + ', not ' + repr(options['allocation_method']) + '.')
+    options['allocation_method'] = method
+    if options['net_change_from_to_rule'] is not None:
+        rule = str(options['net_change_from_to_rule']).strip()
+        if rule not in NET_CHANGE_FROM_TO_RULES:
+            raise NameError('net_change_from_to_rule' + where + ' must be one of ' + ', '.join(NET_CHANGE_FROM_TO_RULES) + ' or blank, not ' +
+                            repr(options['net_change_from_to_rule']) + '.')
+        options['net_change_from_to_rule'] = rule
+    for name in ('whole_pixel_rounding_experimental', 'regional_targets_must_be_met'):
+        options[name] = _parse_option_flag(name, options[name], where)
+    if method == 'net_change' and options['net_change_from_to_rule'] is None:
+        raise NameError('allocation_method net_change' + where + ' needs net_change_from_to_rule, one of ' + ', '.join(NET_CHANGE_FROM_TO_RULES) +
+                        '. The split of losses among gains has no default.')
+    return options
+
+def allocation_options(p, where=''):
+    """The validated allocator options p carries now. Tasks read the options through this, never with bool() or getattr defaults of their own."""
+    return resolve_allocation_options({name: getattr(p, name, None) for name in ALLOCATION_OPTION_DEFAULTS}, where)
+
+def set_allocation_options(p, where=''):
+    """Validate the options p carries, write the resolved values back onto p and return them."""
+    options = allocation_options(p, where)
+    for name, value in options.items():
+        setattr(p, name, value)
+    return options
+
+def check_scenario_allocation_options(p):
+    """Validate the allocator options of every row of p.scenarios_df before anything runs.
+
+    A column the CSV has is authoritative for every row, and a blank cell there takes the package default. An option the CSV has no
+    column for takes the value p carries (the default, or what the run file set), the same for every row."""
+    columns = [name for name in ALLOCATION_OPTION_DEFAULTS if name in p.scenarios_df.columns]
+    for position, (_, row) in enumerate(p.scenarios_df.iterrows()):
+        values = {name: getattr(p, name, None) for name in ALLOCATION_OPTION_DEFAULTS if name not in columns}
+        values.update({name: hb.parse_attribute_value(p, name, row[name]) for name in columns})
+        label = row['scenario_label'] if 'scenario_label' in row.index else row.get('counterfactual_label', '')
+        resolve_allocation_options(values, ' in scenarios row ' + str(position + 1) + ' (' + str(label) + ') of ' +
+                                   str(getattr(p, 'scenario_definitions_path', 'the scenarios CSV')))
+
 def set_derived_attributes(p):
 
     # Resolutions come from the fine and coarse maps

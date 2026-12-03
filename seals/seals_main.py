@@ -1485,10 +1485,14 @@ def allocations(p):
         p.iterator_replacements['projected_coarse_change_dir'] = []
         p.iterator_replacements['cur_dir_parent_dir'] = []
 
-
+        # Each child gets its own row's allocator options. Without these replacements every child inherited whatever the last row scanned
+        # here left on p. An option the CSV has no column for is never written by a row, so every child gets the value p carries.
+        for name in seals_utils.ALLOCATION_OPTION_DEFAULTS:
+            p.iterator_replacements[name] = []
 
         for index, row in p.scenarios_df.iterrows():
             seals_utils.assign_df_row_to_object_attributes(p, row)
+            row_allocation_options = seals_utils.allocation_options(p, ' in scenarios row with index ' + str(index) + ' (' + str(p.counterfactual_label) + ')')
 
             # HACK Seals_years, cannot use typical hack here cause has both
             # if hasattr(p, 'seals_years'):
@@ -1599,6 +1603,8 @@ def allocations(p):
 
                     p.iterator_replacements['projected_coarse_change_dir'].append(projected_coarse_change_dir)
                     p.iterator_replacements['cur_dir_parent_dir'].append(os.path.join(p.cur_dir, p.exogenous_label, p.climate_label, p.model_label, p.counterfactual_label, str(year)))
+                    for name, value in row_allocation_options.items():
+                        p.iterator_replacements[name].append(value)
 
 
 
@@ -1789,11 +1795,12 @@ def adjacent_coarse_budgets(p):
     sources.update({kind + '_' + str(k): path for k, (kind, path) in enumerate(tiles)})
     sources['coefficients'] = calibration_path
     sources.update({'layer_' + name: path for name, path in zip(layer_names, layer_paths)})
+    options = seals_utils.allocation_options(p, ' in adjacent_coarse_budgets for ' + str(p.year))
     settings = {'year': int(p.year), 'class_ids': [int(i) for i in p.changing_class_indices], 'class_labels': labels,
                 'layer_names': layer_names, 'layer_coefficients': layer_coefficients.tolist(),
                 'neighborhood': getattr(p, 'adjacency_neighborhood', 'queen'),
                 'zero_weight_cells': getattr(p, 'adjacency_zero_weight_cells', 'after_positive'), 'tolerance_ha': 1e-6,
-                'whole_pixels': getattr(p, 'allocation_method', 'gridded') == 'net_change' and bool(getattr(p, 'whole_pixel_rounding_experimental', False))}
+                'whole_pixels': options['allocation_method'] == 'net_change' and options['whole_pixel_rounding_experimental']}
     hb.create_directories(p.cur_dir)
     provenance_path = os.path.join(p.cur_dir, 'adjacent_coarse_budgets_provenance.json')
     reuse = seals_utils.reuse_outputs_if_inputs_unchanged('adjacent_coarse_budgets', provenance_path, routed_paths + [p.adjacent_coarse_budgets_path],
@@ -1962,7 +1969,7 @@ def regional_transitions(p):
     if seals_utils.reuse_outputs_if_inputs_unchanged('regional_transitions', provenance_path, outputs, sources, settings):
         # The cached tables are reused, but whether they pass is judged again, so a strict run never accepts a failure a permissive run saved.
         summary = pd.read_csv(p.regional_transitions_summary_path, encoding='utf-8-sig')
-        seals_utils.check_regional_targets(summary, p.year, getattr(p, 'regional_targets_must_be_met', False), settings['tolerance_ha'],
+        seals_utils.check_regional_targets(summary, p.year, seals_utils.allocation_options(p)['regional_targets_must_be_met'], settings['tolerance_ha'],
                                           p.changing_class_labels)
         return p
 
@@ -2010,7 +2017,7 @@ def regional_transitions(p):
         # An audit must not stop the years that follow: say what went wrong, write no tables and let the run go on. A strict run
         # cannot accept targets it could not check, so it stops.
         message = 'regional_transitions: no tables written for ' + str(p.year) + ' because ' + str(error)
-        if getattr(p, 'regional_targets_must_be_met', False):
+        if seals_utils.allocation_options(p)['regional_targets_must_be_met']:
             raise NameError(message + '. The targets could not be checked, and regional_targets_must_be_met is set.')
         hb.log('WARNING: ' + message)
         return p
@@ -2027,7 +2034,7 @@ def regional_transitions(p):
     transitions.to_csv(p.regional_transitions_path, encoding='utf-8-sig', index=False)
     summary.to_csv(p.regional_transitions_summary_path, encoding='utf-8-sig', index=False)
     seals_utils.save_provenance(provenance_path, sources, settings)
-    seals_utils.check_regional_targets(summary, p.year, getattr(p, 'regional_targets_must_be_met', False), settings['tolerance_ha'],
+    seals_utils.check_regional_targets(summary, p.year, seals_utils.allocation_options(p)['regional_targets_must_be_met'], settings['tolerance_ha'],
                                           p.changing_class_labels)
     return p
 
@@ -2872,13 +2879,15 @@ def allocation(passed_p=None):
             allow_contracting = np.int64(p.allow_contracting)
             # Strange choice, but the allocation function both calibrates AND RUNS the final projection using the calibration. If instead you want to
             # Run on precalibrated parameters, you have to reload coarse_change_3d.
-            allocation_method = getattr(p, 'allocation_method', 'gridded')
+            options = seals_utils.allocation_options(p, ' in allocation for ' + str(p.year))
+            allocation_method = options['allocation_method']
             if allocation_method == 'net_change':
                 # Net gains and net losses are placed together, with the allocator calibration uses. It ignores allow_contracting.
                 report_path = os.path.join(p.cur_dir, 'net_change_allocation_report.csv')
                 lulc_projected_array, output_change_arrays, change_happened = seals_utils.allocate_net_change_for_tile(
                     projected_coarse_change_3d, lulc_baseline_array, spatial_layers_3d, generation_best_parameters, spatial_layer_function_types_1d,
-                    valid_mask_array, changing_class_indices_array, p.changing_class_labels, hectares_per_grid_cell, p.net_change_from_to_rule, report_path)
+                    valid_mask_array, changing_class_indices_array, p.changing_class_labels, hectares_per_grid_cell, options['net_change_from_to_rule'],
+                    report_path)
             elif allocation_method != 'gridded':
                 raise NameError('allocation_method must be gridded or net_change, not ' + str(allocation_method))
             else:

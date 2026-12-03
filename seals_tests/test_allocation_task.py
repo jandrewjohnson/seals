@@ -354,3 +354,23 @@ def test_mean_area_pixels_do_not_conserve_hectares_where_the_donor_is_smaller_an
     realized = raster_net_change(root, 2018, [], ONE_REGION)
     assert realized[(1, 'cropland')] == pytest.approx(5.6) and realized[(1, 'othernat')] == pytest.approx(-5.6)
     assert realized[(1, 'forest')] == 0.0
+
+# --- which allocator runs -------------------------------------------------------------------------------------------------------------------
+
+def spy(monkeypatch, module, name, calls):
+    real = getattr(module, name)
+    def wrapped(*args, **kwargs):
+        calls.append(name)
+        return real(*args, **kwargs)
+    monkeypatch.setattr(module, name, wrapped)
+
+@pytest.mark.parametrize('rule', [None, 'proportional'])
+def test_the_selected_allocator_is_the_one_the_real_task_calls(tmp_path, monkeypatch, rule):
+    """With the default options the real allocation task calls the gridded kernel and never the net-change allocator, and with
+    allocation_method net_change it calls the net-change allocator and never the gridded kernel."""
+    calls = []
+    spy(monkeypatch, seals_main, 'calibrate', calls)
+    spy(monkeypatch, seals_main.seals_utils, 'allocate_net_change_for_tile', calls)
+    run(str(tmp_path), {2018: top_cell_gain(4.0)}, rule=rule)
+    expected = 'allocate_net_change_for_tile' if rule else 'calibrate'
+    assert calls and set(calls) == {expected}
