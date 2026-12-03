@@ -1489,6 +1489,11 @@ def allocations(p):
         # here left on p. An option the CSV has no column for is never written by a row, so every child gets the value p carries.
         for name in seals_utils.ALLOCATION_OPTION_DEFAULTS:
             p.iterator_replacements[name] = []
+        # Each child also gets its own row's year lists. The audit and the budget routing find earlier years' maps through them, so a list
+        # left on p by the last row scanned (a baseline row's base year, say) hid this year's map and read the change as zero.
+        p.iterator_replacements['years'] = []
+        if hasattr(p, 'seals_years'):
+            p.iterator_replacements['seals_years'] = []
 
         for index, row in p.scenarios_df.iterrows():
             seals_utils.assign_df_row_to_object_attributes(p, row)
@@ -1605,6 +1610,9 @@ def allocations(p):
                     p.iterator_replacements['cur_dir_parent_dir'].append(os.path.join(p.cur_dir, p.exogenous_label, p.climate_label, p.model_label, p.counterfactual_label, str(year)))
                     for name, value in row_allocation_options.items():
                         p.iterator_replacements[name].append(value)
+                    p.iterator_replacements['years'].append(list(p.years))
+                    if hasattr(p, 'seals_years'):
+                        p.iterator_replacements['seals_years'].append(list(p.seals_years))
 
 
 
