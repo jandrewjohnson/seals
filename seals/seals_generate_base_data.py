@@ -540,7 +540,7 @@ def local_data_regressors_starting_values(p):
 
             # for all static variables, set to zero, except for as a hack one of them so that the it is edefined everyone.
             if not hasattr(p, 'static_regressor_paths'):
-                p.static_regressor_paths = {label: p.get_path(os.path.join('seals', 'static_regressors', label + '.tif')) for label in default_static_regressor_labels}
+                p.static_regressor_paths = {label: p.get_path(os.path.join('seals', 'static_regressors', label.lower() + '.tif')) for label in default_static_regressor_labels}
 
             for static_regressor_label, path in p.static_regressor_paths.items():
                 # base_data_path = os.path.join(p.base_data_dir, 'lulc', 'esa', 'seals7', 'binaries' + lulc_alternate_reclassification_string, str(p.key_base_year), 'lulc_esa_seals7_' + str(p.base_year) + '_class_' + str(p.changing_class_indices[c]) + '_binary.tif')

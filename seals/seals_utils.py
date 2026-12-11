@@ -22,7 +22,6 @@ import pandas as pd
 import scipy
 import scipy.ndimage
 import scipy.stats as st
-from google.cloud import storage
 from matplotlib import pyplot as plt
 from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
 from osgeo import gdal
@@ -688,44 +687,6 @@ def set_derived_attributes(p):
 
     p.processing_resolution_arcseconds = p.processing_resolution * 3600.0 # MUST BE FLOAT
 
-def download_google_cloud_blob(bucket_name, source_blob_name, credentials_path, destination_file_name, chunk_size=262144*5,):
-
-    print("""DEPRECATED FOR HB VERSION. Downloads a blob from the bucket.""")
-
-    # raise
-    require_database = True
-    if hb.path_exists(credentials_path) and require_database:
-        client = storage.Client.from_service_account_json(credentials_path)
-    else:
-        raise NameError('Unable to find database license. Your code currently is stating it should be found at ' + str(credentials_path) + ' relative to where the run script was launched. If you would like to generate your own database, disable this check (set require_database to False). Otherwise, feel free to reach out to the developer of SEALS to acquire the license key. It is only limited because the data are huge and expensive to host (600+ Gigabytes).')
-
-    try:
-        bucket = client.get_bucket(bucket_name)
-    except Exception as e:
-        L.critical('Unable to get bucket ' + str(bucket_name) + ' with exception ' + str(e))
-
-    try:
-        blob = bucket.get_blob(source_blob_name) # LEARNING POINT, difference between bucket.blob and bucket.get_blob is the latter sets extra attributes like blob.size.
-    except Exception as e:
-        L.critical('Unable to get blob ' + str(source_blob_name) + ' with exception ' + str(e))
-
-    if blob is None:
-        L.critical('Unable to get blob ' + str(source_blob_name) + ' from ' + source_blob_name + ' in ' + bucket_name + '.')
-
-
-    L.info('Starting to download to ' + destination_file_name + ' from ' + source_blob_name + ' in ' + bucket_name + '. The size of the object is ' + str(blob.size))
-
-    current_dir = os.path.split(destination_file_name)[0]
-    hb.create_directories(current_dir)
-
-
-    try:
-        blob.download_to_filename(destination_file_name)
-    except Exception as e:
-        L.critical('Blob download_to_file failed for ' + str(destination_file_name) + ' with exception ' + str(e))
-
-
-
 def generate_scenarios_csv_and_put_in_input_dir(p):
     # In the event that the scenarios csv was not set, this currently wouldn't yet be a scenarios_df
     # Yet, I still want to be able to iterate over it. So thus, I need to GENERATE the scenarios_df from the project_flow
@@ -868,8 +829,8 @@ def set_attributes_to_default(p):
 
     # Path to the coarse land-use change data. SEALS supports 2 types: a netcdf directory of geotiffs following
     # the documented structure.
-    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-MESSAGE-ssp245-2-1-f_gn_2015-2100.nc"
-    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-IMAGE-ssp126-2-1-f_gn_2015-2100.nc'
+    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc"
+    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4mips_landstate_scenariomip_uofmd-image-ssp126-2-1-f_gn_2015-2100.nc'
 
     # Label of the LULC data being reclassified into the simplified form.
     p.lulc_src_label = 'esa'
@@ -982,8 +943,8 @@ def set_attributes_to_dynamic_default(p):
 
     # Path to the coarse land-use change data. SEALS supports 2 types: a netcdf directory of geotiffs following
     # the documented structure.
-    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-MESSAGE-ssp245-2-1-f_gn_2015-2100.nc"
-    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-IMAGE-ssp126-2-1-f_gn_2015-2100.nc'
+    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc"
+    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4mips_landstate_scenariomip_uofmd-image-ssp126-2-1-f_gn_2015-2100.nc'
 
     # Label of the LULC data being reclassified into the simplified form.
     p.lulc_src_label = 'esa'
@@ -1095,8 +1056,8 @@ def set_attributes_to_dynamic_default_with_different_inputs(p):
 
     # Path to the coarse land-use change data. SEALS supports 2 types: a netcdf directory of geotiffs following
     # the documented structure.
-    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-MESSAGE-ssp245-2-1-f_gn_2015-2100.nc"
-    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-IMAGE-ssp126-2-1-f_gn_2015-2100.nc'
+    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc"
+    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4mips_landstate_scenariomip_uofmd-image-ssp126-2-1-f_gn_2015-2100.nc'
 
     # Label of the LULC data being reclassified into the simplified form.
     p.lulc_src_label = 'esa'
@@ -1209,8 +1170,8 @@ def set_attributes_to_dynamic_many_year_default(p):
 
     # Path to the coarse land-use change data. SEALS supports 2 types: a netcdf directory of geotiffs following
     # the documented structure.
-    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-MESSAGE-ssp245-2-1-f_gn_2015-2100.nc"
-    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-IMAGE-ssp126-2-1-f_gn_2015-2100.nc'
+    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc"
+    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4mips_landstate_scenariomip_uofmd-image-ssp126-2-1-f_gn_2015-2100.nc'
 
     # Label of the LULC data being reclassified into the simplified form.
     p.lulc_src_label = 'esa'
