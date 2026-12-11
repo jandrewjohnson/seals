@@ -485,7 +485,7 @@ def local_data_regressors_starting_values(p):
                 # TODOO RENAME Everything Full and Simp instead of ESA and seals7_simplified_mosaic_is_natural.... This will generalize to any dataset.
                 base_data_path = os.path.join(p.base_data_dir, 'lulc', p.lulc_src_label,  p.lulc_simplification_label, 'binaries', str(p.key_base_year), 'binary_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + str(p.key_base_year) + '_' + str(p.all_class_labels[c]) + '.tif')
 
-                extant_path =  os.path.join(p.fine_processed_inputs_dir, 'lulc', p.lulc_src_label,  p.lulc_simplification_label, 'binaries', str(p.key_base_year), 'binary_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + str(p.key_base_year) + '_' + str(p.all_class_labels[c]) + '.tif')
+                extant_path = seals_utils.lulc_derived_regressor_path(p, 'presence_constraint', p.all_class_labels[c], p.key_base_year)
 
                 row = [label + '_presence_constraint', extant_path,
                        'multiplicative'] + \
@@ -497,7 +497,7 @@ def local_data_regressors_starting_values(p):
             for c, label in enumerate(p.all_class_labels):
                 base_data_path = os.path.join(p.base_data_dir, 'lulc', p.lulc_src_label,  p.lulc_simplification_label, 'binaries', str(p.key_base_year), 'binary_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + str(p.key_base_year) + '_' + str(p.all_class_labels[c]) + '.tif')
 
-                extant_path = os.path.join(p.fine_processed_inputs_dir, 'lulc', p.lulc_src_label,  p.lulc_simplification_label, 'binaries', str(p.key_base_year), 'binary_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + str(p.key_base_year) + '_' + str(p.all_class_labels[c]) + '.tif')
+                extant_path = seals_utils.lulc_derived_regressor_path(p, 'presence', p.all_class_labels[c], p.key_base_year)
 
 
                 row = [label + '_presence',
@@ -524,7 +524,7 @@ def local_data_regressors_starting_values(p):
                 for c, label in enumerate(p.all_class_labels):
                     base_data_path = os.path.join(p.base_data_dir, 'lulc', p.lulc_src_label,  p.lulc_simplification_label, 'convolutions', str(p.key_base_year), 'convolution_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + str(p.key_base_year) + '_' + str(p.all_class_labels[c]) + '_gaussian_' + str(sigma) + '.tif')
 
-                    extant_path = os.path.join(p.fine_processed_inputs_dir, 'lulc', p.lulc_src_label,  p.lulc_simplification_label, 'convolutions', str(p.key_base_year), 'convolution_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + str(p.key_base_year) + '_' + str(p.all_class_labels[c]) + '_gaussian_' + str(sigma) + '.tif')
+                    extant_path = seals_utils.lulc_derived_regressor_path(p, 'gaussian', p.all_class_labels[c], p.key_base_year, sigma)
 
                     row = [label + '_gaussian_' + str(sigma),
                            extant_path,

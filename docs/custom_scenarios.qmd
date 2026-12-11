@@ -54,6 +54,50 @@ searches the project `input/` dir, then `base_data`, then the cloud bucket,
 downloading if needed. Always write them with **forward slashes**, on every
 platform.
 
+### Calibration allocation method (optional)
+
+`calibration_allocation_method` chooses which allocator scores candidate coefficients during calibration. It is
+optional: blank or absent keeps the default, and existing scenario files need no change. Set it as
+`p.calibration_allocation_method` in the run file before `run_project(p)`. It applies to a whole fit,
+because calibration tiles are stored under `intermediate/calibration/<tile>/` with no scenario label.
+
+| Value | Allocator | Request | Predictors | Use |
+|-------|-----------|---------|------------|-----|
+| `change_matrix` (default; blank or absent) | `seals_allocation_from_change_matrix` | observed gross transition matrix, pixels | as listed in the starting coefficient table | the existing calibration, unchanged |
+| `projection` | `seals_allocation_gridded_input`, the projection allocator | observed signed net hectares per changing class and coarse cell, per-pixel areas | land-cover-derived rows at `training_start_year` | coefficients fitted the way projection uses them |
+
+Under `projection`:
+
+- **Same call as projection.** Layer loading, coefficient columns and the allocator call are the functions that
+  `allocation` uses (`load_projection_spatial_layers`, `select_coefficient_columns`, `run_projection_allocator`), with
+  the same class order, `allow_contracting`, constraint layers and loss sigma. Only the gridded allocator is supported:
+  any other `allocation_method` raises.
+- **Requests.** For each changing class and coarse cell, the request is the end-year minus the start-year class area in
+  hectares, summed over pixels valid in both maps with each pixel's own area (`aoi_ha_per_cell_fine_path`). Gains are
+  positive and losses negative. Nothing is balanced or substituted. Non-changing classes (water, other) are reported
+  but not requested.
+- **Predictors.** Presence, presence-constraint and gaussian rows are read from their `training_start_year` products. A
+  row whose listed path is not the standard product path, or whose start-year product is missing, stops the run rather
+  than being guessed. Static rows (soil, protection and the like) are used as listed and recorded as undated. The end
+  map is used only as the target.
+- **Valid cells.** A cell is used where both the start and the end maps have data.
+- **Outputs per tile.** `trained_coefficients_zone_<tile>.csv` in the usual format, with `data_location` as listed in
+  the starting table, plus `lulc_projected.tif` and `observed_net_requests_ha.csv`. The CSV lists start, end, request,
+  realised change and residual for every class and coarse cell.
+- **Search.** The coefficient search and its score are the same as the default's. Only the allocator that maps each
+  candidate differs.
+
+Both methods write `trained_coefficients_zone_<tile>_provenance.json` beside the coefficients. It records the method,
+the allocator, the training years, the search settings and the starting table's md5. Under `projection` it also
+records `allow_contracting` and the predictor paths actually used. A stored tile is reused only if its recorded
+settings match the current ones: a mismatch raises and names the settings that differ. Under `projection`, a stored tile
+without a provenance file also raises. To refit after changing a setting, use a fresh project dir or remove the tile.
+
+Limits: a fit in `projection` mode is a fit to observed net change. It does not reproduce gross transitions, and its
+coefficients are not interchangeable with `change_matrix` ones. A request that equals a sum of pixel areas sits on the
+allocator's `goal_left > 0` edge, so floating-point rounding can decide whether one more pixel is placed. The
+residual column shows when this happens.
+
 ### A note on `scenario_type`
 
 Three values appear in current files:

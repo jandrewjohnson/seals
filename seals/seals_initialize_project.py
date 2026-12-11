@@ -40,6 +40,10 @@ def initialize_project(p):
     p.training_end_year = p.key_base_year
     p.scenario_years = [p.training_start_year]  # Legacy name: calibration builds its ha_difference filenames from the first entry.
 
+    # Which allocator scores calibration candidates: blank or absent = 'change_matrix' (the default); 'projection' fits with the
+    # projection allocator on observed net requests. Resolved once here; set it on p (or as a scenarios column) before this call.
+    seals_utils.resolve_calibration_allocation_method(p)
+
     # calibration_parameters_override_dict can be used in specific scenarios to e.g. not allow expansion
     # of cropland into forest by overwriting the default calibration. Consumed by seals_main, so seals
     # owns its definition (custody moved here from gtappy's initializers). Set project-specific
