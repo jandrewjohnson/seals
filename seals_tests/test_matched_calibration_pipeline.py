@@ -1,6 +1,6 @@
-"""Projection-matched calibration through the REAL task chain (review repairs for be5aaf8).
+"""Projection-matched calibration through the real task chain.
 
-Each test names the review finding it guards. The world, the run and the projection path are in
+The world, the run and the projection path are in
 matched_calibration_pipeline.py: real scenario loading and initializer, real binaries, convolutions, starting values,
 calibration iterator with pruning, combined table, prepare_allocation_coefficients and allocation.
 
@@ -45,7 +45,7 @@ def calibrated_map(p, tile):
     return hb.as_array(os.path.join(zones_dir(p, tile), 'lulc_projected.tif')).astype(np.int64)
 
 
-# ---------------------------------------------------------------- P1-2 start-year convolutions
+# ---------------------------------------------------------------- start-year convolutions
 
 def test_projection_generates_and_reads_start_year_convolutions_legacy_does_not(projection_run, legacy_run):
     p, _ = projection_run
@@ -59,7 +59,7 @@ def test_projection_generates_and_reads_start_year_convolutions_legacy_does_not(
         assert dated and all(r['year'] == mp.START_YEAR and os.sep + str(mp.START_YEAR) + os.sep in r['used'] for r in dated)
 
 
-# ---------------------------------------------------------------- P1-4C pruning by per-pixel net hectares
+# ---------------------------------------------------------------- pruning by per-pixel net hectares
 
 def test_count_neutral_tile_is_kept_by_projection_and_pruned_by_legacy(projection_run, legacy_run):
     p, _ = projection_run
@@ -72,7 +72,7 @@ def test_count_neutral_tile_is_kept_by_projection_and_pruned_by_legacy(projectio
     assert cropland == pytest.approx(mp.hectares_per_fine_cell()[0, 20] - mp.hectares_per_fine_cell()[11, 15])
 
 
-# ---------------------------------------------------------------- P1-1 presence constraints in the search
+# ---------------------------------------------------------------- presence constraints in the search
 
 def test_constraint_rows_are_imposed_before_the_search_and_never_move(projection_run):
     """Every multiplicative row of each trained tile equals apply_presence_constraints of the starting table, the same
@@ -93,7 +93,7 @@ def test_constraint_rows_are_imposed_before_the_search_and_never_move(projection
 @pytest.mark.parametrize('settings', [{}, {'additional_protected_class_labels': ['urban']}, {'allow_contracting': 1}])
 def test_calibrated_maps_never_place_on_protected_classes(tmp_path, settings):
     """Water, other (and urban when declared protected) carry the highest soil score: without the constraints the fit
-    places on them (be5aaf8 did)."""
+    places on them."""
     p, _ = mp.run(tmp_path, **settings)
     start, _ = mp.maps()
     protected = [W, X] + ([U] if settings.get('additional_protected_class_labels') else [])
@@ -117,7 +117,7 @@ def _coarse_of(p, tile):
     raise KeyError(tile)
 
 
-# ---------------------------------------------------------------- P1-1 / P1-3 / P2-2 task parity through the real chain
+# ---------------------------------------------------------------- task parity through the real chain
 
 @pytest.mark.parametrize('settings', [{}, {'allow_contracting': 1}, {'additional_protected_class_labels': ['urban']}])
 def test_calibrated_map_equals_real_allocation_with_float64_requests(tmp_path, settings):
@@ -130,9 +130,10 @@ def test_calibrated_map_equals_real_allocation_with_float64_requests(tmp_path, s
         np.testing.assert_array_equal(projected, calibrated_map(p, tile))
 
 
-def test_float32_request_serialization_differs_only_at_knife_edge_cells(projection_run):
-    """Production coarse change rasters are Float32. An observed request equals a sum of pixel areas, so the allocator's
-    goal_left > 0 test sits on its edge and rounding to Float32 can add or drop one pixel. Report, do not fix."""
+def test_float32_quantized_requests_differ_only_at_knife_edge_cells(projection_run):
+    """SEALS writes projection demand rasters as Float64 (the parity test above). Requests quantized elsewhere, for
+    example supplied as Float32 GeoTIFFs, are rounded: an observed request equals a sum of pixel areas, so the allocator's
+    goal_left > 0 test sits on its edge and rounding can add or drop one pixel. Reported, not corrected."""
     p, _ = projection_run
     report = {}
     for tile in mp.calibration_tiles(p):
@@ -143,10 +144,10 @@ def test_float32_request_serialization_differs_only_at_knife_edge_cells(projecti
         n_diff = int((projected != calibrated).sum())
         report[tile] = {'differing_pixels': n_diff, 'requests_changed_by_float32': rounded}
         assert n_diff <= 2 * len(rounded)  # at most one pixel placed or dropped per rounded request, plus its displacement
-    print('float32 serialization report', report)
+    print('float32 quantized request report', report)
 
 
-# ---------------------------------------------------------------- P1-3 end-only missing observations
+# ---------------------------------------------------------------- end-only missing observations
 
 def test_end_only_missing_observation_is_refused(tmp_path):
     def drop_end_observation(end):
@@ -154,6 +155,41 @@ def test_end_only_missing_observation_is_refused(tmp_path):
         return end
     with pytest.raises(NameError, match='end-only missing observations'):
         mp.run(tmp_path, end_override=drop_end_observation)
+
+
+def test_end_only_missing_observation_in_an_otherwise_unchanged_tile_is_refused(tmp_path):
+    """The no-change tile (1, 0) would be pruned; a cell missing at the end keeps it, so the refusal is reached."""
+    def drop_end_observation(end):
+        end[14, 2] = mp.NDV  # observed in START_YEAR, tile (1, 0)
+        return end
+    with pytest.raises(NameError, match='end-only missing observations'):
+        mp.run(tmp_path, end_override=drop_end_observation)
+
+
+def test_an_end_map_changed_after_pruning_refuses_the_cached_tile_selection(tmp_path):
+    """The block-list cache itself refuses, before any active tile's provenance is consulted: a tile pruned as
+    unchanged has no provenance of its own."""
+    p, paths = mp.run(tmp_path)
+    start, end = mp.maps()
+    end[14, 2] = mp.NDV  # in the pruned tile (1, 0)
+    mp.write_raster(paths['lulc'][mp.END_YEAR], end, mp.FINE, mp.NDV, gdal.GDT_Byte)
+    q = mp.make_project(str(tmp_path), paths, ('projection',))
+    with pytest.raises(NameError, match=r'Cached calibration block lists .* selected from different inputs or settings \(lulc_end\)'):
+        q.execute()
+
+
+def test_a_changed_block_subset_refuses_the_cached_tile_selection(tmp_path):
+    p, paths = mp.run(tmp_path)
+    q = mp.make_project(str(tmp_path), paths, ('projection',), subset_of_blocks_to_run=[0])
+    with pytest.raises(NameError, match=r'selected from different inputs or settings \(subset_of_blocks_to_run\)'):
+        q.execute()
+
+
+def test_no_tile_with_observed_change_is_refused_by_name_and_caches_nothing(tmp_path):
+    start, _ = mp.maps()
+    with pytest.raises(NameError, match='No calibration tile has observed net change'):
+        mp.run(tmp_path, end_override=lambda end: start.copy())
+    assert not os.path.exists(os.path.join(str(tmp_path), 'project', 'intermediate', 'calibration', 'fine_blocks_list.csv'))
 
 
 def test_start_only_missing_cell_is_not_placeable_and_requests_count_only_start_observed_cells(projection_run):
@@ -172,7 +208,7 @@ def test_start_only_missing_cell_is_not_placeable_and_requests_count_only_start_
         assert table[table.class_label == label].observed_net_ha.values[0] == pytest.approx(expected, abs=1e-9)
 
 
-# ---------------------------------------------------------------- P1-4A/B stale tiles and combined tables
+# ---------------------------------------------------------------- stale tiles and combined tables
 
 def test_changed_protection_or_warm_start_refuses_the_stored_tiles(tmp_path):
     p, paths = mp.run(tmp_path)
@@ -221,7 +257,7 @@ def test_a_repeated_run_with_the_same_settings_reuses_everything(tmp_path):
     assert before == {t: hb.hash_file_path(path, 'md5') for t, path in mp.calibration_tiles(q).items()}
 
 
-# ---------------------------------------------------------------- P1-4D the scenarios CSV column
+# ---------------------------------------------------------------- the scenarios CSV column
 
 def test_the_csv_column_selects_the_method_and_survives_the_scenario_row_loops(tmp_path):
     p, _ = mp.run(tmp_path, methods=('projection', ''))
@@ -243,7 +279,7 @@ def test_an_attribute_that_contradicts_the_csv_is_refused(tmp_path):
         mp.make_project(str(tmp_path), paths, ('projection',), attribute_method='change_matrix')
 
 
-# ---------------------------------------------------------------- P2-1 warm start and plot labels
+# ---------------------------------------------------------------- warm start and plot labels
 
 def test_projection_honours_the_warm_start_and_labels_plots_by_changing_class(tmp_path, monkeypatch):
     """The warm-start values reach the search's starting coefficients (the constraint block is rebuilt afterwards, as in

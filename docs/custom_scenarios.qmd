@@ -94,7 +94,8 @@ Under `projection`:
   listed and recorded as undated. The end map is used only as the target.
 - **Tile pruning.** A tile is calibrated if any changing class has a nonzero per-pixel net change in it. The default
   method prunes on coarse differences that use a uniform pixel area, which read a count-neutral move between pixels of
-  different area as no change.
+  different area as no change. A tile with a cell observed at the start and missing at the end is kept, so it reaches
+  the refusal above. If no tile has any net change, the run stops with a named error and writes no coefficients.
 - **Outputs per tile.** `trained_coefficients_zone_<tile>.csv` in the usual format, with `data_location` as listed in
   the starting table, plus `lulc_projected.tif` (class ids, 255 = no data, as `allocation` writes) and
   `observed_net_requests_ha.csv`. The CSV lists start, end, request, realised change and residual for every class and
@@ -106,16 +107,39 @@ Both methods write `trained_coefficients_zone_<tile>_provenance.json` beside the
 the allocator, the training years, the search settings, the md5 of the starting table and of any warm start, and the
 path, size and modification time of the land-cover maps and predictors. Under `projection` it also records
 `allow_contracting`, the protected classes and the pixel-area raster. The combined table
-`trained_coefficients_<project>.csv` records the md5 of every tile table it concatenates, and the cached calibration
-block lists record the method they were pruned for. A stored tile, combined table or block list is reused only if it
+`trained_coefficients_<project>.csv` records the md5 of every tile table it concatenates. The cached calibration
+block lists record the method they were pruned for and, under `projection`, the AOI, bounding box, resolutions,
+`subset_of_blocks_to_run`, training years and the identities of the two land-cover maps and the pixel-area raster:
+a tile pruned as unchanged has no tile provenance, so a later change to its inputs is caught here. Under
+`change_matrix` only the method is checked, as before. A stored tile, combined table or block list is reused only if it
 matches the current settings; otherwise the run stops and names what differs. Files written before provenance existed
 are accepted as `change_matrix` results and refused under `projection`. To refit with other settings, use a fresh
 project root.
 
-Limits: a fit in `projection` mode is a fit to observed net change. It does not reproduce gross transitions, and its
-coefficients are not interchangeable with `change_matrix` ones. A request that equals a sum of pixel areas sits on the
-allocator's `goal_left > 0` edge, so floating-point rounding, including the Float32 that coarse change rasters are
-written in, can decide whether one more pixel is placed. The residual column shows when this happens.
+Limits:
+
+- A fit in `projection` mode is a fit to observed net change. It does not reproduce gross transitions, and its
+  coefficients are not interchangeable with `change_matrix` ones.
+- SEALS writes projection demand rasters (`coarse_simplified_ha_difference_from_previous_year`, `regional_change`) as
+  Float64, and on Float64 requests the calibrated map equals what `allocation` produces from the same start map. Only
+  calibration's own diagnostic `coarse_observed_ha_difference` is Float32, and `allocation` never reads it. A request
+  that equals a sum of pixel areas sits on the allocator's `goal_left > 0` edge, so requests quantized outside SEALS
+  (for example supplied as Float32) can place or drop one pixel. The residual column shows when this happens.
+- Cells missing at the start only are left out of the requests and the fit, so in a coarse cell that has them the
+  request covers only the start-observed part. Their count per tile is in the provenance file, not per coarse cell.
+- Static predictor paths under `base_data/` or `intermediate/fine_processed_inputs/` are re-rooted when the combined
+  table is used from another project root (`rebase_project_paths`). A static path outside both trees is used as
+  written and fails if that folder is moved or deleted.
+- `prepare_allocation_coefficients` re-dates the presence-constraint layers to `key_base_year` and also replaces the
+  literal `2014` anywhere in every `data_location` with `key_base_year`. A static file whose path contains `2014` is
+  therefore pointed at another file, so keep that string out of static paths.
+- With `calibration_parameters_source = calibration_task`, `allocation` reads the per-tile tables directly and skips
+  `prepare_allocation_coefficients`. That is supported only for projection from the same root, with
+  `key_base_year` equal to `training_end_year` and the same protected classes. Projection from another root, from
+  another year, or with scenario-specific `additional_protected_class_labels` needs the combined table as
+  `calibration_parameters_source`.
+- Parity has been checked on synthetic worlds for the default settings, `allow_contracting = 1` and an added
+  protected class. It is not a claim of predictive skill or of hectare closure for real data.
 
 ### A note on `scenario_type`
 

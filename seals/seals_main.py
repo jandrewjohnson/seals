@@ -500,6 +500,10 @@ def calibration(p):
             'global_coarse_blocks_list': global_coarse_blocks_list,
             'global_processing_blocks_list': global_processing_blocks_list,
         }
+        if calibration_method == 'projection' and len(fine_blocks_list) == 0:
+            raise NameError("No calibration tile has observed net change between " + str(p.training_start_year) + ' and '
+                            + str(p.training_end_year) + " in this AOI, so 'projection' has nothing to fit and no coefficients are "
+                            'written. Use another AOI or training period, or the default change_matrix method.')
         for block_name, block_list in combined_block_lists_dict.items():
             hb.python_object_to_csv(block_list, os.path.join(p.cur_dir, block_name + '.csv'), '2d_list')
         seals_utils.write_calibration_block_lists_provenance(p, p.cur_dir)

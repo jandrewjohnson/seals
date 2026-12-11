@@ -3148,11 +3148,35 @@ def write_combined_coefficients_provenance(p, combined_path, tile_coefficient_pa
     with open(calibration_provenance_path(combined_path), 'w') as f:
         json.dump(combined_coefficients_provenance(p, tile_coefficient_paths), f, indent=1)
 
-def check_calibration_block_lists_cache(p, block_lists_dir):
-    """Refuse cached calibration block lists pruned under a different calibration method.
+def calibration_block_selection(p):
+    """What the cached calibration block lists were selected from: method, spatial and block configuration, and (under
+    'projection', which prunes on them) the identities of the opening and ending maps and the pixel-area raster."""
+    method = resolve_calibration_allocation_method(p)
+    selection = {'calibration_allocation_method': method}
+    if method != 'projection':
+        return selection
+    subset = getattr(p, 'subset_of_blocks_to_run', None)
+    selection.update({
+        'aoi': str(getattr(p, 'aoi', None)),
+        'bb': [float(i) for i in p.bb] if getattr(p, 'bb', None) is not None else None,
+        'processing_resolution': float(p.processing_resolution),
+        'fine_resolution': float(p.fine_resolution),
+        'coarse_resolution': float(p.coarse_resolution),
+        'subset_of_blocks_to_run': [int(i) for i in subset] if subset is not None else None,
+        'training_start_year': int(p.training_start_year),
+        'training_end_year': int(p.training_end_year),
+        'lulc_start': file_identity(p.lulc_simplified_paths[p.training_start_year]),
+        'lulc_end': file_identity(p.lulc_simplified_paths[p.training_end_year]),
+        'hectares_per_fine_cell': file_identity(p.aoi_ha_per_cell_fine_path),
+    })
+    return selection
 
-    The two methods prune differently (projection keeps tiles with any per-pixel net change), so a list cached by one is
-    not valid for the other. Lists cached before this sidecar existed are accepted as change-matrix lists.
+def check_calibration_block_lists_cache(p, block_lists_dir):
+    """Refuse cached calibration block lists that were not selected from the current inputs and settings.
+
+    Under 'change_matrix' only the method is checked, and lists cached before the sidecar existed are accepted. Under
+    'projection' the sidecar must exist and match calibration_block_selection(p) in full, because a tile pruned as
+    unchanged has no tile provenance that could catch a later change to its inputs.
     """
     method = resolve_calibration_allocation_method(p)
     sidecar = os.path.join(block_lists_dir, 'calibration_blocks_provenance.json')
@@ -3162,17 +3186,25 @@ def check_calibration_block_lists_cache(p, block_lists_dir):
                             'net change and cannot reuse them. Use a fresh project root.')
         return
     with open(sidecar) as f:
-        stored = json.load(f).get('calibration_allocation_method')
-    if stored != method:
-        raise NameError('Cached calibration block lists in ' + block_lists_dir + ' were pruned for ' + repr(stored) + ', not ' + repr(method)
-                        + '. Use a fresh project root.')
+        stored = json.load(f)
+    if stored.get('calibration_allocation_method') != method:
+        raise NameError('Cached calibration block lists in ' + block_lists_dir + ' were pruned for '
+                        + repr(stored.get('calibration_allocation_method')) + ', not ' + repr(method) + '. Use a fresh project root.')
+    if method != 'projection':
+        return
+    current = json.loads(json.dumps(calibration_block_selection(p)))
+    differing = sorted(k for k in set(stored) | set(current) if stored.get(k) != current.get(k))
+    if differing:
+        raise NameError('Cached calibration block lists in ' + block_lists_dir + ' were selected from different inputs or settings ('
+                        + ', '.join(differing) + '). Tiles pruned as unchanged would not be re-checked. Use a fresh project root.')
 
 def write_calibration_block_lists_provenance(p, block_lists_dir):
     with open(os.path.join(block_lists_dir, 'calibration_blocks_provenance.json'), 'w') as f:
-        json.dump({'calibration_allocation_method': resolve_calibration_allocation_method(p)}, f, indent=1)
+        json.dump(calibration_block_selection(p), f, indent=1)
 
 def block_has_observed_net_change(p, fine_block, coarse_block):
-    """True if any changing class has a nonzero per-pixel net hectare change in any coarse cell of the block.
+    """True if any changing class has a nonzero per-pixel net hectare change in any coarse cell of the block, or if any
+    cell is observed at the start and missing at the end (so the tile reaches the refusal in calibration_zones_projection).
 
     Used to prune calibration tiles under 'projection': count-based coarse differences (uniform pixel area) can be zero
     where the per-pixel net change the fit requests is not.
@@ -3180,8 +3212,11 @@ def block_has_observed_net_change(p, fine_block, coarse_block):
     start = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.training_start_year], fine_block).astype(np.int64)
     end = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.training_end_year], fine_block).astype(np.int64)
     ha = hb.load_geotiff_chunk_by_cr_size(p.aoi_ha_per_cell_fine_path, fine_block).astype(np.float64)
-    valid = np.where((start != hb.get_ndv_from_path(p.lulc_simplified_paths[p.training_start_year]))
-                     & (end != hb.get_ndv_from_path(p.lulc_simplified_paths[p.training_end_year])), 1, 0)
+    start_observed = start != hb.get_ndv_from_path(p.lulc_simplified_paths[p.training_start_year])
+    ndv_end = hb.get_ndv_from_path(p.lulc_simplified_paths[p.training_end_year])
+    valid = np.where(start_observed & (end != ndv_end), 1, 0)
     aspect_ratio = int(fine_block[2]) // int(coarse_block[2])
+    if np.any(start_observed & (end == ndv_end)):
+        return True  # calibration_zones_projection refuses end-only missing observations; prune would hide them
     requests, _, _ = observed_net_requests_ha(start, end, ha, valid, list(p.changing_class_indices), aspect_ratio)
     return bool(np.any(requests != 0))
