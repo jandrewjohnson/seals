@@ -178,7 +178,7 @@ def test_projection_mode_candidate_equals_the_production_projection_task(tmp_pat
     assert sum((v > 0).any() for v in requests.values()) >= 2  # competing receiving classes
     q = fx.base_project(str(tmp_path / 'cal'), paths, fx.START_YEAR)
     q.allow_contracting = p.allow_contracting
-    projected_path = fx.run_projection(q, coefficients_path, requests, fx.END_YEAR, fx.START_YEAR)
+    projected_path = fx.run_projection(q, coefficients_path, requests, fx.END_YEAR, fx.START_YEAR, prepare=True)
     projected = hb.as_array(projected_path).astype(np.int64)
     calibrated = hb.as_array(os.path.join(zones_dir, 'lulc_projected.tif')).astype(np.int64)
     valid = (fx.START != fx.NDV) & (fx.END != fx.NDV)
@@ -205,12 +205,24 @@ def test_the_bounded_search_is_repeatable_and_its_selection_is_recorded(tmp_path
 
 @pytest.mark.parametrize('first, second', [('change_matrix', 'projection'), ('projection', 'change_matrix')])
 def test_a_tile_made_under_one_method_is_refused_under_the_other(tmp_path, first, second):
+    """The method is resolved once per ProjectFlow (calibration_allocation_method_resolved), so the other method comes
+    from a new ProjectFlow on the same root, as a second run would."""
     p, paths, zones_dir = calibrate_in(tmp_path, first)
-    p.calibration_allocation_method = second
+
+    def rerun(method):
+        q = fx.base_project(str(tmp_path), paths, fx.END_YEAR)
+        q.calibration_allocation_method = method
+        q.local_data_regressors_starting_values_path = p.local_data_regressors_starting_values_path
+        return fx.run_calibration(q)
     with pytest.raises(NameError, match='calibration_allocation_method stored'):
-        fx.run_calibration(p)
-    p.calibration_allocation_method = first
-    fx.run_calibration(p)  # same settings: reused, no error
+        rerun(second)
+    rerun(first)  # same settings: reused, no error
+
+
+def test_the_resolved_method_cannot_be_switched_on_the_same_projectflow(tmp_path):
+    p, paths, zones_dir = calibrate_in(tmp_path, 'projection')
+    p.calibration_allocation_method = 'change_matrix'  # e.g. a later scenario row re-hydrating p
+    assert seals_utils.resolve_calibration_allocation_method(p) == 'projection'
 
 
 def test_a_changed_projection_setting_is_refused_and_a_sidecarless_tile_only_passes_as_legacy(tmp_path):
@@ -222,5 +234,6 @@ def test_a_changed_projection_setting_is_refused_and_a_sidecarless_tile_only_pas
     p.allow_contracting = 0
     with pytest.raises(NameError, match='no provenance'):
         fx.run_calibration(p)
-    p.calibration_allocation_method = 'change_matrix'
-    assert seals_utils.check_calibration_cache(p, os.path.join(zones_dir, 'trained_coefficients_zone_0_0.csv'))
+    q = fx.base_project(str(tmp_path), paths, fx.END_YEAR)
+    q.local_data_regressors_starting_values_path = p.local_data_regressors_starting_values_path
+    assert seals_utils.check_calibration_cache(q, os.path.join(zones_dir, 'trained_coefficients_zone_0_0.csv'))

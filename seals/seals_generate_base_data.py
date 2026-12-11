@@ -385,6 +385,10 @@ def lulc_convolutions(p):
             years_to_convolve = p.years_to_convolve_override
         else:
             years_to_convolve = [p.key_base_year]
+            # Projection-matched calibration reads start-year convolutions (seals_utils.date_lulc_derived_regressors).
+            if hasattr(p, 'training_start_year') and seals_utils.resolve_calibration_allocation_method(p) == 'projection':
+                if p.training_start_year not in years_to_convolve:
+                    years_to_convolve = years_to_convolve + [p.training_start_year]
         # for c, row in p.starting_coefficients_df:
         for c, label in enumerate(p.all_class_labels):
             for sigma in p.gaussian_sigmas_to_test:

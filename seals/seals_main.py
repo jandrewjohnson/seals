@@ -224,10 +224,17 @@ def combined_trained_coefficients(p):
     p.combined_calibration_file_path = os.path.join(p.cur_dir, 'trained_coefficients_' + current_project_name + '.csv')
 
     if p.run_this:
+        block_indices = hb.get_global_block_list_indices_from_block_size(p.processing_resolution)
+        tile_coefficient_paths = []
+        for block_index in block_indices:
+            tile = str(block_index[0]) + '_' + str(block_index[1])
+            tile_path = os.path.join(calibration_dir, tile, 'calibration_zones', 'trained_coefficients_zone_' + tile + '.csv')
+            if hb.path_exists(tile_path):
+                tile_coefficient_paths.append(tile_path)
 
-        if not hb.path_exists(p.combined_calibration_file_path):
+        # A stored combined table is reused only if it was built from exactly these tile tables (raises if stale).
+        if not seals_utils.check_combined_coefficients_cache(p, p.combined_calibration_file_path, tile_coefficient_paths):
 
-            block_indices = hb.get_global_block_list_indices_from_block_size(p.processing_resolution)
 
             extant_block_calibration_paths = []
 
@@ -270,6 +277,7 @@ def combined_trained_coefficients(p):
                 hb.log('Imposed presence constraints on: ' + ', '.join(protected))
 
             df.to_csv(p.combined_calibration_file_path)
+            seals_utils.write_combined_coefficients_provenance(p, p.combined_calibration_file_path, tile_coefficient_paths)
 
 
 
@@ -365,6 +373,11 @@ def calibration(p):
     except:
         blocks_lists_already_exist = False
 
+    calibration_method = seals_utils.resolve_calibration_allocation_method(p)
+    if all(hb.path_exists(i) for i in p.combined_block_lists_paths.values()):
+        # Block lists pruned under another method are refused (projection prunes by per-pixel net change).
+        seals_utils.check_calibration_block_lists_cache(p, p.cur_dir)
+
     if blocks_lists_already_exist:
         fine_blocks_list = list(hb.file_to_python_object(os.path.join(p.cur_dir, 'fine_blocks_list.csv'), '2d_list'))
         coarse_blocks_list = list(hb.file_to_python_object(os.path.join(p.cur_dir, 'coarse_blocks_list.csv'), '2d_list'))
@@ -441,6 +454,17 @@ def calibration(p):
         for c, block in enumerate(old_coarse_blocks_list):
             progress_percent = float(c) / float(len(old_coarse_blocks_list)) * 100.0
             print ( 'Percent finished: ' + str(progress_percent), end='\r', flush=False)
+            if calibration_method == 'projection':
+                # The projection fit requests per-pixel net hectares; the coarse differences below use a uniform pixel
+                # area, so a count-neutral move between pixels of different area reads as no change there.
+                if seals_utils.block_has_observed_net_change(p, old_fine_blocks_list[c], old_coarse_blocks_list[c]):
+                    fine_blocks_list.append(old_fine_blocks_list[c])
+                    coarse_blocks_list.append(old_coarse_blocks_list[c])
+                    processing_blocks_list.append(old_processing_blocks_list[c])
+                    global_fine_blocks_list.append(old_global_fine_blocks_list[c])
+                    global_coarse_blocks_list.append(old_global_coarse_blocks_list[c])
+                    global_processing_blocks_list.append(old_global_processing_blocks_list[c])
+                continue
             skip = []
             current_coarse_change_rasters = []
             for class_label in p.class_labels:
@@ -466,8 +490,19 @@ def calibration(p):
                 global_processing_blocks_list.append(old_global_processing_blocks_list[c])
 
         # Write the blockslists to csvs to avoid future reprocessing (actually is quite slow (2 mins) when 64000 tiles).
+        # Write the PRUNED lists: combined_block_lists_dict was built before pruning and still holds the unpruned ones, so a
+        # resumed run used to calibrate the zones the first run had left out.
+        combined_block_lists_dict = {
+            'fine_blocks_list': fine_blocks_list,
+            'coarse_blocks_list': coarse_blocks_list,
+            'processing_blocks_list': processing_blocks_list,
+            'global_fine_blocks_list': global_fine_blocks_list,
+            'global_coarse_blocks_list': global_coarse_blocks_list,
+            'global_processing_blocks_list': global_processing_blocks_list,
+        }
         for block_name, block_list in combined_block_lists_dict.items():
             hb.python_object_to_csv(block_list, os.path.join(p.cur_dir, block_name + '.csv'), '2d_list')
+        seals_utils.write_calibration_block_lists_provenance(p, p.cur_dir)
 
     else:
         fine_blocks_list = list(hb.file_to_python_object(os.path.join(p.cur_dir, 'fine_blocks_list.csv'), '2d_list'))
@@ -937,7 +972,7 @@ def calibration_zones_logit(passed_p=None):
 
 
 
-def search_calibration_coefficients(p, spatial_regressors_df, starting_coefficients_2d, change_class_labels, evaluate):
+def search_calibration_coefficients(p, spatial_regressors_df, starting_coefficients_2d, change_class_labels, evaluate, plot_class_labels=None):
     """The calibration coefficient search, shared by both calibration allocation methods; only evaluate differs.
 
     Per generation: one +/- additive_coefficients_modulo try per (additive or gaussian regressor, coefficient row), a ranked
@@ -950,10 +985,13 @@ def search_calibration_coefficients(p, spatial_regressors_df, starting_coefficie
         change_class_labels (list): class id of each coefficient row.
         evaluate (callable): coefficients_2d -> (overall_similarity_score, lulc_projected_array, overall_similarity_plot,
             class_similarity_scores, class_similarity_plots).
+        plot_class_labels (list): label of each class similarity plot, in the order evaluate returns them; defaults to
+            p.class_labels (the change-matrix allocator returns one per class).
 
     Returns:
         tuple: (best coefficients_2d, projected map of the final evaluation, output table of the last generation)
     """
+    plot_class_labels = p.class_labels if plot_class_labels is None else plot_class_labels
     generation_best_parameters = None
     additive_coefficients_modulo = 1.
     p.generation_parameters = OrderedDict()
@@ -1191,7 +1229,7 @@ def search_calibration_coefficients(p, spatial_regressors_df, starting_coefficie
             hb.save_array_as_geotiff(overall_similarity_plot, p.overall_similarity_plot_path, p.lulc_baseline_path, ndv=-9999., data_type=6)
 
             for c, plot in enumerate(class_similarity_plots):
-                class_similarity_plot_path = os.path.join(p.cur_dir, 'class_' + p.class_labels[c] + '_similarity_plot.tif')
+                class_similarity_plot_path = os.path.join(p.cur_dir, 'class_' + plot_class_labels[c] + '_similarity_plot.tif')
                 hb.save_array_as_geotiff(plot, class_similarity_plot_path, p.lulc_baseline_path, ndv=-9999., data_type=6)
 
         # Update for best at end of generation
@@ -1210,14 +1248,23 @@ def calibration_zones_projection(p, final_coefficients_path):
     """Projection-matched calibration of one tile: candidates are scored on the projection allocator's maps.
 
     Requests are the observed signed net hectares per changing class and coarse cell between the training start and end
-    maps (per-pixel areas). Predictors are the start-year land-cover products (static regressors as listed). Start map,
-    valid mask, class ordering, coefficient layout, layer loading, constraint layers and allow_contracting are the
-    projection's own (load_projection_spatial_layers, run_projection_allocator). The search and its score are the shared
-    search_calibration_coefficients, unchanged. Writes the coefficients in the usual format, the projected map, the request
-    table, the realised-versus-requested table and the provenance sidecar.
+    maps (per-pixel areas). Predictors are the start-year land-cover products (static regressors as listed). The starting
+    table gets the presence constraints projection imposes (apply_presence_constraints with this project's protected
+    classes, as prepare_allocation_coefficients does); the search changes only additive and gaussian rows, so the
+    constraints hold for every candidate. Placement is restricted by the opening map only (start != ndv), as in the first
+    projection step. A cell observed at the start but not at the end is refused: its outcome is unknown, and the blurred
+    fit term would otherwise read it as an observed class. Layer loading, coefficient layout, allocator call,
+    allow_contracting and loss sigma are the projection's own (load_projection_spatial_layers, select_coefficient_columns,
+    run_projection_allocator). The search and its score are the shared search_calibration_coefficients. Writes the
+    coefficients in the usual format, the projected map, the request table and the provenance sidecar.
     """
     starting_coefficients_path = p.local_data_regressors_starting_values_path
-    spatial_regressors_df = pd.read_csv(starting_coefficients_path)
+    spatial_regressors_by_name = pd.read_csv(starting_coefficients_path, index_col=0)
+    seals_utils.apply_warm_start_coefficients(p, spatial_regressors_by_name)
+    spatial_regressors_df = spatial_regressors_by_name.reset_index()
+    additional_protected = seals_utils.resolve_additional_protected_class_labels(p)
+    spatial_regressors_df = seals_utils.apply_presence_constraints(spatial_regressors_df, p.all_class_labels, p.changing_class_labels,
+                                                                   additional_protected)
     p.lulc_baseline_path = os.path.join(p.cur_dir, 'lulc_baseline.tif')
     p.fine_match_path = p.lulc_baseline_path
     p.loss_function_sigma = np.float64(7.0)
@@ -1236,7 +1283,15 @@ def calibration_zones_projection(p, final_coefficients_path):
     lulc_end_array = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.training_end_year], p.fine_blocks_list).astype(np.int64)
     ndv_start = hb.get_ndv_from_path(p.lulc_simplified_paths[p.training_start_year])
     ndv_end = hb.get_ndv_from_path(p.lulc_simplified_paths[p.training_end_year])
-    valid_mask_array = np.where((lulc_start_array != ndv_start) & (lulc_end_array != ndv_end), 1, 0).astype(np.int64)
+    start_observed = lulc_start_array != ndv_start
+    end_missing = start_observed & (lulc_end_array == ndv_end)
+    if end_missing.any():
+        raise NameError(str(int(end_missing.sum())) + ' cells of tile ' + os.path.basename(os.path.dirname(p.cur_dir)) + ' have a '
+                        + str(p.training_start_year) + ' class but no ' + str(p.training_end_year) + ' class. Projection-matched '
+                        'calibration does not support end-only missing observations: placement may use these cells, but their '
+                        'outcome is unknown and the blurred fit term has no way to leave them out. No result is written.')
+    # The opening-map mask of the first projection step (allocation(): base map != ndv; calibration has no earlier step).
+    valid_mask_array = np.where(start_observed, 1, 0).astype(np.int64)
     hectares_per_grid_cell = hb.load_geotiff_chunk_by_cr_size(p.aoi_ha_per_cell_fine_path, p.fine_blocks_list).astype(np.float64)
 
     requests_all, start_ha, end_ha = seals_utils.observed_net_requests_ha(lulc_start_array, lulc_end_array, hectares_per_grid_cell,
@@ -1254,11 +1309,12 @@ def calibration_zones_projection(p, final_coefficients_path):
                                         hectares_per_grid_cell, p.cur_dir, p.lulc_baseline_path, p.call_string)[:5]
 
     best_2d, lulc_projected_array, output_df_2 = search_calibration_coefficients(
-        p, spatial_regressors_df, starting_coefficients_2d, p.changing_class_indices, evaluate)
+        p, spatial_regressors_df, starting_coefficients_2d, p.changing_class_indices, evaluate, p.changing_class_labels)
 
     output_df_2.to_csv(final_coefficients_path, index=False)
     p.lulc_projected_path = os.path.join(p.cur_dir, 'lulc_projected.tif')
-    hb.save_array_as_geotiff(lulc_projected_array, p.lulc_projected_path, p.lulc_baseline_path, ndv=-9999., data_type=1)
+    # As allocation() writes its map: class ids with 255 as no-data.
+    hb.save_array_as_geotiff(lulc_projected_array, p.lulc_projected_path, p.lulc_baseline_path, ndv=255, data_type=1)
 
     # Requests and what the final candidate realised, every class and coarse cell, losses and non-changing classes included.
     realised_all, _, _ = seals_utils.observed_net_requests_ha(lulc_start_array, np.asarray(lulc_projected_array, dtype=np.int64),
@@ -1277,8 +1333,9 @@ def calibration_zones_projection(p, final_coefficients_path):
     pd.DataFrame(rows).to_csv(requests_path, index=False)
     seals_utils.write_calibration_provenance(p, final_coefficients_path, {
         'predictors': predictor_records, 'requests_table': requests_path,
-        'valid_pixels': int(valid_mask_array.sum()), 'pixels': int(valid_mask_array.size),
-        'pixels_valid_at_start_without_end_observation': int(((lulc_start_array != ndv_start) & (lulc_end_array == ndv_end)).sum()),
+        'placement_pixels': int(valid_mask_array.sum()), 'pixels': int(valid_mask_array.size),
+        'pixels_missing_at_start_observed_at_end': int(((~start_observed) & (lulc_end_array != ndv_end)).sum()),
+        'protected_class_labels': seals_utils.protected_class_labels(p.all_class_labels, p.changing_class_labels, additional_protected),
         'request_total_by_changing_class_ha': {p.changing_class_labels[i]: float(coarse_change_3d[i].sum()) for i in range(len(p.changing_class_indices))},
         'selected_coefficients': {str(p.changing_class_labels[i]): [float(v) for v in best_2d[i]] for i in range(len(p.changing_class_indices))}})
 
@@ -1326,23 +1383,7 @@ def calibration_zones(passed_p=None):
         # starting coefficients from its per-tile global coeffs (matched by calibration_block_index and
         # spatial_regressor_name) instead of the default structured prior. Default (attr unset/None) leaves
         # behavior byte-identical to stock SEALS.
-        _ws_path = getattr(p, 'warm_start_coefficients_path', None)
-        if _ws_path and hb.path_exists(_ws_path):
-            _ws_tile = os.path.basename(os.path.dirname(p.cur_dir))
-            _ws_blk = _ws_tile + '_' + str(int(p.processing_resolution)) + '_' + str(int(p.processing_resolution))
-            _ws_df = pd.read_csv(_ws_path)
-            _ws_df = _ws_df[_ws_df['calibration_block_index'].astype(str) == _ws_blk].drop_duplicates('spatial_regressor_name')
-            if len(_ws_df):
-                _ws_df = _ws_df.set_index('spatial_regressor_name')
-                _ws_cls = [c for c in spatial_regressor_starting_coefficients_read.columns if str(c).startswith('class_')]
-                for _ws_rn in spatial_regressor_starting_coefficients_read.index:
-                    if _ws_rn in _ws_df.index:
-                        for _ws_c in _ws_cls:
-                            if _ws_c in _ws_df.columns:
-                                spatial_regressor_starting_coefficients_read.loc[_ws_rn, _ws_c] = _ws_df.loc[_ws_rn, _ws_c]
-                hb.log('WARM-START: seeded tile ' + _ws_tile + ' from global coeffs (block ' + _ws_blk + ')')
-            else:
-                hb.log('WARM-START: no global coeffs for block ' + _ws_blk + '; using default prior')
+        seals_utils.apply_warm_start_coefficients(p, spatial_regressor_starting_coefficients_read)
         # spatial_regressor_starting_coefficients_read = pd.read_csv(os.path.join(p.input_dir, 'spatial_regressor_starting_coefficients.csv'), index_col=0)
         # NZ_brazil fix: pad to len(p.class_labels) rows so the array aligns with the
         # (n_all x n_all) coarse_change_matrix at line 1011 and the Cython kernel's

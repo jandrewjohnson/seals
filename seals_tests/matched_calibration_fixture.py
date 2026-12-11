@@ -197,8 +197,12 @@ def run_calibration(p):
     return zones_dir
 
 
-def run_projection(p, coefficients_path, requests_by_label, year, previous_year, root_name='allocation'):
-    """Run the real allocation task for one step from previous_year with the given coarse requests (ha) and coefficients."""
+def run_projection(p, coefficients_path, requests_by_label, year, previous_year, root_name='allocation', prepare=False):
+    """Run the real allocation task for one step from previous_year with the given coarse requests (ha) and coefficients.
+
+    prepare=True passes the table through seals_utils.prepare_allocation_coefficients first, as allocation_zones does.
+    The default reads it as is, which is how the before/after evidence (validation/capture_outputs.py) was made.
+    """
     from seals import seals_main
     tile_dir = os.path.join(p.intermediate_dir, root_name, '0_0')
     cur_dir = os.path.join(tile_dir, 'allocation')
@@ -214,6 +218,9 @@ def run_projection(p, coefficients_path, requests_by_label, year, previous_year,
         write_raster(path, np.asarray(requests_by_label[label], dtype=np.float64), COARSE)
     p.calibration_parameters_source = coefficients_path
     p.combined_calibration_parameters_df = pd.read_csv(coefficients_path)
+    if prepare:
+        # As allocation_zones: rebuild the presence constraints and re-root the layers for this run.
+        p.combined_calibration_parameters_df = seals_utils.prepare_allocation_coefficients(p, p.combined_calibration_parameters_df, coefficients_path)
     p.cur_dir_parent_dir = tile_dir
     p.cur_dir = cur_dir
     seals_main.allocation(p)
