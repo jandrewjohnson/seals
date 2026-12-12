@@ -2934,8 +2934,6 @@ PRIOR_SHARE_NUMERICS = {
     'fit_tolerance_counts': 1e-9,        # largest margin residual of the count fit, in cells
     'fit_tolerance_normalized': 1e-10,   # largest margin residual of the hectare fit, as a share of the total
     'max_iterations': 10000,             # row-then-column scalings before the fit is reported as not converged
-    'zero_tolerance': 1e-9,              # an edge whose largest feasible share of the total is at most this carries nothing
-    'positive_tolerance': 1e-6,          # an edge whose largest feasible share is at least this can carry flow; between the two is a numerical failure
     'snap_tolerance': 1e-8,              # cells within this of a whole number are first treated as that whole number
     'equal_total_tolerance': 1e-9,       # hectare totals within this share of each other are treated as equal for the hectare fit
 }
@@ -3003,57 +3001,92 @@ def transition_prior(loss, gain, support, history=None, alpha=1.0):
     prior = loss[:, None] * (proportional + (1.0 - alpha) * (historical - proportional))
     return prior, fallback, unsupported
 
-def support_feasibility(row, column, support, zero_tolerance=PRIOR_SHARE_NUMERICS['zero_tolerance'],
-                        positive_tolerance=PRIOR_SHARE_NUMERICS['positive_tolerance']):
-    """Whether the margins can be met on the support, and which supported edges can carry no flow at all.
+def exact_max_flow(capacity, source, sink):
+    """Maximum flow by shortest augmenting paths, in exact arithmetic (int or Fraction capacities).
 
-    Margins are divided by their total, so the tolerances are shares of it. Feasibility is a transport linear program. Each supported edge is then
-    maximized under the same margins: at most zero_tolerance means the edge is zero in every solution and is removed, at least positive_tolerance
-    means it can carry flow, and anything between is a numerical failure, never a silent removal.
+    Args:
+        capacity (dict): {(from_node, to_node): capacity}.
+
+    Returns:
+        tuple: the flow value and {(from_node, to_node): flow}.
+    """
+    from collections import deque
+    residual, neighbours = dict(capacity), {}
+    for u, v in capacity:
+        residual.setdefault((v, u), 0)
+        neighbours.setdefault(u, set()).add(v)
+        neighbours.setdefault(v, set()).add(u)
+    value = 0
+    while True:
+        parent, queue = {source: None}, deque([source])
+        while queue and sink not in parent:
+            u = queue.popleft()
+            for v in sorted(neighbours.get(u, ()), key=str):
+                if v not in parent and residual[(u, v)] > 0:
+                    parent[v] = u
+                    queue.append(v)
+        if sink not in parent:
+            return value, {e: capacity[e] - residual[e] for e in capacity}
+        path, v = [], sink
+        while parent[v] is not None:
+            path.append((parent[v], v))
+            v = parent[v]
+        push = min(residual[e] for e in path)
+        for u, v in path:
+            residual[(u, v)] -= push
+            residual[(v, u)] += push
+        value += push
+
+def support_feasibility(row, column, support, equal_total_tolerance=PRIOR_SHARE_NUMERICS['equal_total_tolerance']):
+    """Whether the margins can be met on the support, and the largest flow each supported edge can carry, both decided exactly.
+
+    The margins are converted to exact fractions (a float is a fraction exactly), so no solver tolerance decides anything. Feasibility is a maximum
+    flow. An edge's largest flow is what a feasible flow already puts on it plus the most that can circulate back from its column to its row, down
+    edges that carry flow and up any supported edge. An edge whose largest flow is exactly zero is removed: no flow that meets the margins uses it.
+    Totals that differ by at most equal_total_tolerance of the larger are made equal by scaling the columns to the row total, and the change is
+    returned. Larger differences are infeasible.
 
     Args:
         row (array): row margins (losses), non-negative.
-        column (array): column margins (gains), non-negative, with the same total.
+        column (array): column margins (gains), non-negative.
         support (array): (n_rows, n_columns) where flow is permitted.
 
     Returns:
-        dict: status ('feasible', 'infeasible', 'numerical failure'), reduced_support (the support without forced zeros), forced_zero (list of
-            (row, column) edges removed), detail (str).
+        dict: status ('feasible' or 'infeasible'), reduced_support (the support without edges that carry nothing), forced_zero (list of (row, column)
+            edges removed), largest_share ({edge: largest flow as a share of the total}), total_adjustment (row total minus column total, before
+            scaling), detail (str).
     """
-    from scipy.optimize import linprog
-    row, column = np.asarray(row, dtype=np.float64), np.asarray(column, dtype=np.float64)
-    total = row.sum()
-    empty = np.zeros(support.shape, dtype=bool)
-    if total == 0 and column.sum() == 0:
-        return {'status': 'feasible', 'reduced_support': empty, 'forced_zero': [], 'detail': 'zero total'}
-    if abs(total - column.sum()) > zero_tolerance * max(total, column.sum()):
-        return {'status': 'infeasible', 'reduced_support': empty, 'forced_zero': [], 'detail': 'row and column totals differ'}
-    edges = [tuple(e) for e in np.argwhere(support & (row[:, None] > 0) & (column[None, :] > 0))]
-    rows_needed, columns_needed = np.flatnonzero(row > 0), np.flatnonzero(column > 0)
-    if not edges or any(not any(e[0] == i for e in edges) for i in rows_needed) or any(not any(e[1] == j for e in edges) for j in columns_needed):
-        return {'status': 'infeasible', 'reduced_support': empty, 'forced_zero': [], 'detail': 'a class with a margin has no supported edge'}
-    equal = np.array([[float(e[0] == i) for e in edges] for i in rows_needed] + [[float(e[1] == j) for e in edges] for j in columns_needed])
-    target = np.concatenate([row[rows_needed], column[columns_needed]]) / total
-    check = linprog(np.zeros(len(edges)), A_eq=equal, b_eq=target, bounds=(0, None), method='highs')
-    if check.status == 2:
-        return {'status': 'infeasible', 'reduced_support': empty, 'forced_zero': [], 'detail': 'no flow meets the margins on this support'}
-    if check.status != 0 or np.abs(equal @ check.x - target).max() > zero_tolerance:
-        return {'status': 'numerical failure', 'reduced_support': empty, 'forced_zero': [], 'detail': 'feasibility solver: ' + str(check.message)}
-    reduced, forced = support & (row[:, None] > 0) & (column[None, :] > 0), []
-    for k, (i, j) in enumerate(edges):
-        cost = np.zeros(len(edges))
-        cost[k] = -1.0
-        best = linprog(cost, A_eq=equal, b_eq=target, bounds=(0, None), method='highs')
-        if best.status != 0 or np.abs(equal @ best.x - target).max() > zero_tolerance:
-            return {'status': 'numerical failure', 'reduced_support': empty, 'forced_zero': forced, 'detail': 'edge maximization: ' + str(best.message)}
-        largest = -best.fun
-        if largest <= zero_tolerance:
-            reduced[i, j] = False
-            forced.append((int(i), int(j)))
-        elif largest < positive_tolerance:
-            return {'status': 'numerical failure', 'reduced_support': empty, 'forced_zero': forced,
-                    'detail': 'edge (%d, %d) can carry at most %.3g of the total, too close to zero to decide' % (i, j, largest)}
-    return {'status': 'feasible', 'reduced_support': reduced, 'forced_zero': forced, 'detail': ''}
+    from fractions import Fraction
+    exact = lambda values: [Fraction(int(v)) if isinstance(v, (int, np.integer)) else Fraction(float(v)) for v in values]
+    row, column = exact(row), exact(column)
+    total, column_total = sum(row), sum(column)
+    result = {'status': 'feasible', 'reduced_support': np.zeros(support.shape, dtype=bool), 'forced_zero': [], 'largest_share': {},
+              'total_adjustment': 0.0, 'detail': ''}
+    if total == 0 and column_total == 0:
+        return dict(result, detail='zero total')
+    if column_total == 0 or abs(total - column_total) > Fraction(equal_total_tolerance) * max(total, column_total):
+        return dict(result, status='infeasible', detail='row and column totals differ')
+    result['total_adjustment'] = float(total - column_total)
+    column = [c * total / column_total for c in column]
+    edges = [(int(i), int(j)) for i, j in np.argwhere(support) if row[i] > 0 and column[j] > 0]
+    unbounded = 2 * total + 1
+    capacity = {('source', ('row', i)): row[i] for i in range(len(row)) if row[i] > 0}
+    capacity.update({(('column', j), 'sink'): column[j] for j in range(len(column)) if column[j] > 0})
+    capacity.update({(('row', i), ('column', j)): unbounded for i, j in edges})
+    value, flow = exact_max_flow(capacity, 'source', 'sink')
+    if value != total:
+        return dict(result, status='infeasible', detail='no flow meets the margins on this support (short by %.6g)' % float(total - value))
+    used = {edge: flow[(('row', edge[0]), ('column', edge[1]))] for edge in edges}
+    for i, j in edges:
+        cycle = {(('column', k), ('row', r)): used[(r, k)] for r, k in edges if used[(r, k)] > 0 and (r, k) != (i, j)}
+        cycle.update({(('row', r), ('column', k)): unbounded for r, k in edges if (r, k) != (i, j)})
+        largest = used[(i, j)] + exact_max_flow(cycle, ('column', j), ('row', i))[0]
+        result['largest_share'][(i, j)] = float(largest / total)
+        if largest > 0:
+            result['reduced_support'][i, j] = True
+        else:
+            result['forced_zero'].append((i, j))
+    return result
 
 def fit_to_margins(prior, row, column, support, tolerance, max_iterations=PRIOR_SHARE_NUMERICS['max_iterations']):
     """The matrix nearest the prior in generalized Kullback-Leibler divergence with these row and column sums, by row-then-column scaling.
@@ -3095,18 +3128,12 @@ def fit_to_margins(prior, row, column, support, tolerance, max_iterations=PRIOR_
 
 def can_complete_rounding(rows, columns, candidates, n_columns):
     """Whether one more cell on some of the candidate pairs, at most one each, can make up exactly the rows and columns still owed."""
-    from scipy.optimize import linprog
     if rows.sum() != columns.sum() or np.any(rows < 0) or np.any(columns < 0):
         return False
-    if rows.sum() == 0:
-        return True
-    if len(candidates) == 0:
-        return False
-    pair_rows, pair_columns = np.divmod(np.asarray(candidates), n_columns)
-    equal = np.vstack([pair_rows == i for i in range(len(rows))] + [pair_columns == j for j in range(len(columns))]).astype(float)
-    # A transportation problem with unit bounds has whole-number vertices, so a real solution means a whole-cell one exists.
-    return linprog(np.zeros(len(candidates)), A_eq=equal, b_eq=np.concatenate([rows, columns]).astype(float), bounds=(0, 1),
-                   method='highs').status == 0
+    capacity = {('source', ('row', i)): int(r) for i, r in enumerate(rows) if r > 0}
+    capacity.update({(('column', j), 'sink'): int(c) for j, c in enumerate(columns) if c > 0})
+    capacity.update({(('row', p // n_columns), ('column', p % n_columns)): 1 for p in candidates})
+    return exact_max_flow(capacity, 'source', 'sink')[0] == int(rows.sum())
 
 def round_to_margins(exact, row, column, support, snap_tolerance=PRIOR_SHARE_NUMERICS['snap_tolerance']):
     """Whole cells with exactly these row and column sums, each pair the floor or the ceiling of its exact value, zero off the support.
@@ -3171,13 +3198,10 @@ def preferred_flows_from_prior(prior, loss_cells, gain_cells, support, numerics)
     info = {'status': 'ok', 'forced_zero_counts': [], 'fit_iterations_counts': 0, 'fit_residual_counts': 0.0, 'rounding': ''}
     if loss_cells.sum() == 0:
         return np.zeros((n, n), dtype=np.int64), info
-    feasibility = support_feasibility(loss_cells, gain_cells, support, numerics['zero_tolerance'], numerics['positive_tolerance'])
+    feasibility = support_feasibility(loss_cells, gain_cells, support)
     info['forced_zero_counts'] = feasibility['forced_zero']
     if feasibility['status'] == 'infeasible':
         info['status'] = 'count margins infeasible on pair support: ' + feasibility['detail']
-        return None, info
-    if feasibility['status'] != 'feasible':
-        info['status'] = 'numerical failure in count support check: ' + feasibility['detail']
         return None, info
     fitted, iterations, residual, converged = fit_to_margins(prior, loss_cells, gain_cells, feasibility['reduced_support'],
                                                              numerics['fit_tolerance_counts'], numerics['max_iterations'])
@@ -3294,11 +3318,11 @@ def place_net_change_in_cell(request, start, layers, coefficients, layer_types, 
             record['status'] = 'refused: positive donor with no permissible recipient, classes ' + str([int(class_ids[k]) for k in np.flatnonzero(unsupported)])
             return start, False
         if abs(loss.sum() - gain.sum()) <= numerics['equal_total_tolerance'] * max(loss.sum(), gain.sum()):
-            feasibility = support_feasibility(loss, gain, support, numerics['zero_tolerance'], numerics['positive_tolerance'])
-            record['forced_zero_ha'] = feasibility['forced_zero']
+            feasibility = support_feasibility(loss, gain, support, numerics['equal_total_tolerance'])
+            record.update({'forced_zero_ha': feasibility['forced_zero'], 'largest_share_ha': feasibility['largest_share'],
+                           'hectare_total_adjustment_ha': feasibility['total_adjustment']})
             if feasibility['status'] != 'feasible':
-                kind = 'hectare margins infeasible on pair support' if feasibility['status'] == 'infeasible' else 'numerical failure in hectare support check'
-                record['status'] = 'refused: ' + kind + ': ' + feasibility['detail']
+                record['status'] = 'refused: hectare margins infeasible on pair support: ' + feasibility['detail']
                 return start, False
             fitted, iterations, residual, converged = fit_to_margins(prior, loss, gain, feasibility['reduced_support'],
                                                                      numerics['fit_tolerance_normalized'] * loss.sum(), numerics['max_iterations'])

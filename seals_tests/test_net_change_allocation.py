@@ -491,12 +491,53 @@ def test_an_edge_forced_to_zero_by_the_margins_is_removed_before_the_fit():
     assert converged and iterations <= 2 and np.allclose(fitted, [[1, 0, 0], [1, 0, 0], [0, 1, 1]])
 
 
-def test_a_small_positive_edge_is_kept_and_an_undecidable_one_is_a_numerical_failure():
-    support = np.ones((2, 2), bool)
-    kept = seals_utils.support_feasibility(np.array([1e-4, 1 - 1e-4]), np.array([.5, .5]), support)
-    assert kept['status'] == 'feasible' and kept['forced_zero'] == []
-    tiny = seals_utils.support_feasibility(np.array([1e-7, 1 - 1e-7]), np.array([.5, .5]), support)
-    assert tiny['status'] == 'numerical failure' and 'too close to zero' in tiny['detail']
+@pytest.mark.parametrize('epsilon', [1e-10, 1e-8, 1e-7, 1e-4])
+def test_a_tiny_positive_edge_is_kept_and_its_largest_flow_is_exact(epsilon):
+    # The only feasible matrix is [[1 - epsilon, epsilon], [0, 1 + epsilon]], so edge (0, 1) carries epsilon and must not be removed.
+    support = np.array([[True, True], [False, True]])
+    feasibility = seals_utils.support_feasibility(np.array([1., 1]), np.array([1 - epsilon, 1 + epsilon]), support)
+    assert feasibility['status'] == 'feasible' and feasibility['forced_zero'] == [] and feasibility['reduced_support'][0, 1]
+    assert feasibility['largest_share'][(0, 1)] == pytest.approx(epsilon / 2, rel=1e-6)
+    exact = seals_utils.support_feasibility(np.array([1., 1]), np.array([1., 1]), support)
+    assert exact['forced_zero'] == [(0, 1)] and exact['largest_share'][(0, 1)] == 0
+
+
+def test_a_near_boundary_hectare_split_is_refused_as_a_numerical_failure_not_placed_without_the_edge():
+    # Classes 1 and 2 lose 1 ha each. Class 1 may become 3 or 4, class 2 only 4. Class 3 gains 1 - epsilon, so class 1 -> 4 must carry epsilon.
+    lulc = np.repeat([1, 2, 3, 4], 4).reshape(4, 4)
+    layers = layers_allowing(lulc, 4, [(2, 3)])
+    epsilon = 1e-10
+    projected, report, diagnostics = allocate_with([-1, -1, 1 - epsilon, 1 + epsilon], lulc, layers, 'historical_repaired', np.ones((4, 4)))
+    record = diagnostics[0]
+    assert record['forced_zero_ha'] == [] and record['largest_share_ha'][(0, 3)] == pytest.approx(epsilon / 2, rel=1e-6)
+    assert record['status'].startswith('refused: numerical failure: hectare fit did not converge')
+    assert np.array_equal(projected, lulc) and (report.reason[~report.met] == record['status']).all()
+
+
+def test_count_margins_keep_a_one_cell_edge_at_any_total():
+    for total in (10, 10 ** 6, 10 ** 12):
+        feasibility = seals_utils.support_feasibility(np.array([1, total], np.int64), np.array([total, 1], np.int64), np.ones((2, 2), bool))
+        assert feasibility['status'] == 'feasible' and feasibility['forced_zero'] == [] and feasibility['reduced_support'].all()
+
+
+def test_exact_edge_maxima_agree_with_a_linear_program():
+    from scipy.optimize import linprog
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        support = rng.random((int(rng.integers(1, 6)), int(rng.integers(1, 6)))) < .5
+        cells = np.where(support, rng.integers(0, 4, support.shape), 0)
+        row, column = cells.sum(axis=1), cells.sum(axis=0)
+        feasibility = seals_utils.support_feasibility(row, column, support)
+        assert feasibility['status'] == 'feasible'
+        edges = [tuple(e) for e in np.argwhere(support & (row[:, None] > 0) & (column[None, :] > 0))]
+        equal = np.array([[float(e[0] == i) for e in edges] for i in np.flatnonzero(row > 0)]
+                         + [[float(e[1] == j) for e in edges] for j in np.flatnonzero(column > 0)])
+        for k, edge in enumerate(edges):
+            cost = np.zeros(len(edges))
+            cost[k] = -1
+            largest = -linprog(cost, A_eq=equal, b_eq=np.concatenate([row[row > 0], column[column > 0]]), bounds=(0, None), method='highs').fun
+            assert abs(largest / row.sum() - feasibility['largest_share'][edge]) < 1e-9
+            assert (edge in feasibility['forced_zero']) == (largest < .5)
 
 
 def test_margins_the_support_cannot_carry_are_infeasible():
