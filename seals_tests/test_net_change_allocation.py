@@ -808,3 +808,21 @@ def test_rounding_falls_back_to_unsnapped_values_when_snapping_leaves_no_complet
     exact = np.array([[.35, .35, .30], [.65, .65, .70]])
     cells, status = seals_utils.round_to_margins(exact, [1, 2], [1, 1, 1], np.ones((2, 3), bool), snap_tolerance=.4)
     assert status == 'unsnapped' and cells.tolist() == [[0, 1, 0], [1, 0, 1]]
+
+
+def test_hectare_margins_short_of_a_tight_cut_only_by_rounding_are_a_numerical_failure():
+    # Each class may only become its own partner, so row 0 must equal column 0. In floating point 0.1 + 0.2 misses 0.3 by one rounding step.
+    diagonal = np.array([[True, False], [False, True]])
+    rounded = seals_utils.support_feasibility(np.array([.1 + .2, 1.]), np.array([.3, 1.]), diagonal)
+    assert rounded['status'] == 'numerical failure' and rounded['forced_zero'] == []
+    assert seals_utils.support_feasibility(np.array([1., 1]), np.array([1.5, .5]), diagonal)['status'] == 'infeasible'
+    assert seals_utils.support_feasibility(np.array([3, 1], np.int64), np.array([2, 2], np.int64), diagonal)['status'] == 'infeasible'
+
+
+def test_a_rounding_shortfall_in_the_hectare_check_is_refused_as_a_numerical_failure():
+    lulc, layers = four_class_square([(1, 4), (2, 3)])
+    request = [-(.1 + .2), -1.0, .3, 1.0]
+    projected, report, diagnostics = allocate_with(request, lulc, layers, 'historical_repaired', np.ones((4, 4)))
+    assert diagnostics[0]['status'].startswith('refused: numerical failure in hectare support check')
+    assert np.array_equal(projected, lulc)
+    assert_refusal_reported(report, request, diagnostics[0]['status'])

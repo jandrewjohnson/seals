@@ -3044,7 +3044,9 @@ def support_feasibility(row, column, support, equal_total_tolerance=PRIOR_SHARE_
     flow. An edge's largest flow is what a feasible flow already puts on it plus the most that can circulate back from its column to its row, down
     edges that carry flow and up any supported edge. An edge whose largest flow is exactly zero is removed: no flow that meets the margins uses it.
     Totals that differ by at most equal_total_tolerance of the larger are made equal by scaling the columns to the row total, and the change is
-    returned. Larger differences are infeasible.
+    returned. Larger differences are infeasible. Where the largest flow falls short of the total by at most equal_total_tolerance of it, the margins
+    miss a cut the support makes tight only by rounding, and the status is 'numerical failure': nothing shows the margins cannot be met. Whole-cell
+    margins below 1 / equal_total_tolerance cells fall short by at least one cell, so they are never a numerical failure.
 
     Args:
         row (array): row margins (losses), non-negative.
@@ -3052,9 +3054,9 @@ def support_feasibility(row, column, support, equal_total_tolerance=PRIOR_SHARE_
         support (array): (n_rows, n_columns) where flow is permitted.
 
     Returns:
-        dict: status ('feasible' or 'infeasible'), reduced_support (the support without edges that carry nothing), forced_zero (list of (row, column)
-            edges removed), largest_share ({edge: largest flow as a share of the total}), total_adjustment (row total minus column total, before
-            scaling), detail (str).
+        dict: status ('feasible', 'infeasible' or 'numerical failure'), reduced_support (the support without edges that carry nothing),
+            forced_zero (list of (row, column) edges removed), largest_share ({edge: largest flow as a share of the total}), total_adjustment (row
+            total minus column total, before scaling), detail (str).
     """
     from fractions import Fraction
     exact = lambda values: [Fraction(int(v)) if isinstance(v, (int, np.integer)) else Fraction(float(v)) for v in values]
@@ -3075,7 +3077,8 @@ def support_feasibility(row, column, support, equal_total_tolerance=PRIOR_SHARE_
     capacity.update({(('row', i), ('column', j)): unbounded for i, j in edges})
     value, flow = exact_max_flow(capacity, 'source', 'sink')
     if value != total:
-        return dict(result, status='infeasible', detail='no flow meets the margins on this support (short by %.6g)' % float(total - value))
+        status = 'numerical failure' if total - value <= Fraction(equal_total_tolerance) * total else 'infeasible'
+        return dict(result, status=status, detail='no flow meets the margins on this support (short by %.6g)' % float(total - value))
     used = {edge: flow[(('row', edge[0]), ('column', edge[1]))] for edge in edges}
     for i, j in edges:
         cycle = {(('column', k), ('row', r)): used[(r, k)] for r, k in edges if used[(r, k)] > 0 and (r, k) != (i, j)}
@@ -3200,7 +3203,7 @@ def preferred_flows_from_prior(prior, loss_cells, gain_cells, support, numerics)
         return np.zeros((n, n), dtype=np.int64), info
     feasibility = support_feasibility(loss_cells, gain_cells, support)
     info['forced_zero_counts'] = feasibility['forced_zero']
-    if feasibility['status'] == 'infeasible':
+    if feasibility['status'] != 'feasible':
         info['status'] = 'count margins infeasible on pair support: ' + feasibility['detail']
         return None, info
     fitted, iterations, residual, converged = fit_to_margins(prior, loss_cells, gain_cells, feasibility['reduced_support'],
@@ -3322,7 +3325,8 @@ def place_net_change_in_cell(request, start, layers, coefficients, layer_types, 
             record.update({'forced_zero_ha': feasibility['forced_zero'], 'largest_share_ha': feasibility['largest_share'],
                            'hectare_total_adjustment_ha': feasibility['total_adjustment']})
             if feasibility['status'] != 'feasible':
-                record['status'] = 'refused: hectare margins infeasible on pair support: ' + feasibility['detail']
+                kind = 'hectare margins infeasible on pair support' if feasibility['status'] == 'infeasible' else 'numerical failure in hectare support check'
+                record['status'] = 'refused: ' + kind + ': ' + feasibility['detail']
                 return start, False
             fitted, iterations, residual, converged = fit_to_margins(prior, loss, gain, feasibility['reduced_support'],
                                                                      numerics['fit_tolerance_normalized'] * loss.sum(), numerics['max_iterations'])
