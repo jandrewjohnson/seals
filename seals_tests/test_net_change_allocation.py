@@ -826,3 +826,33 @@ def test_a_rounding_shortfall_in_the_hectare_check_is_refused_as_a_numerical_fai
     assert diagnostics[0]['status'].startswith('refused: numerical failure in hectare support check')
     assert np.array_equal(projected, lulc)
     assert_refusal_reported(report, request, diagnostics[0]['status'])
+
+
+@pytest.mark.parametrize('loss_ha, gain_ha', [([-1.0, -1.0], [1.0, 1.0]), ([-2.0, 0.0], [1.0, 1.0])], ids=['two_donors', 'one_donor'])
+@pytest.mark.parametrize('relative_gap', [3e-10, -3e-10, 1.5e-10, -1.5e-10, 0.0])
+def test_hectare_totals_within_the_equal_total_tolerance_are_fitted_on_the_margins_the_support_check_judged(loss_ha, gain_ha, relative_gap):
+    # Gains exceed (or fall short of) losses by less than equal_total_tolerance but more than the fit tolerance per donor. Every pair is allowed.
+    lulc, layers = four_class_square()
+    request = loss_ha + [g * (1 + relative_gap) for g in gain_ha]
+    projected, report, diagnostics = allocate_with(request, lulc, layers, 'historical_repaired', np.ones((4, 4)))
+    record = diagnostics[0]
+    assert record['status'] == 'ok' and record['hectare_fit_iterations'] <= 2
+    assert record['hectare_fit_gain_ha'].sum() == pytest.approx(record['working_loss_ha'].sum(), rel=1e-15)
+    assert record['hectare_fit_gap_to_working_ha'] == pytest.approx(abs(record['working_gain_ha'].sum() - record['working_loss_ha'].sum()) / 2,
+                                                                     rel=1e-3, abs=1e-15)
+    assert np.array_equal(record['requested_ha'], np.array(request)) and np.array_equal(record['working_gain_ha'], np.maximum(request, 0))
+    assert report.met.all() and int((projected != lulc).sum()) == 2
+
+
+def test_a_whole_cell_imbalance_is_infeasible_at_any_total():
+    diagonal = np.array([[True, False], [False, True]])
+    for n in (10, 10 ** 9, 10 ** 12):
+        short = seals_utils.preferred_flows_from_prior(np.ones((2, 2)), np.array([n + 1, n], np.int64), np.array([n, n + 1], np.int64), diagonal,
+                                                       seals_utils.PRIOR_SHARE_NUMERICS)
+        assert short[0] is None and short[1]['status'].startswith('count margins infeasible') and 'short by 1' in short[1]['status']
+        unequal = seals_utils.preferred_flows_from_prior(np.ones((2, 2)), np.array([n, n], np.int64), np.array([n, n + 1], np.int64),
+                                                         np.ones((2, 2), bool), seals_utils.PRIOR_SHARE_NUMERICS)
+        assert unequal[0] is None and unequal[1]['status'].endswith('row and column totals differ')
+        balanced = seals_utils.preferred_flows_from_prior(np.ones((2, 2)), np.array([n + 1, n], np.int64), np.array([n, n + 1], np.int64),
+                                                          np.ones((2, 2), bool), seals_utils.PRIOR_SHARE_NUMERICS)
+        assert balanced[1]['status'] == 'ok' and balanced[0].sum(axis=1).tolist() == [n + 1, n] and balanced[0].sum(axis=0).tolist() == [n, n + 1]

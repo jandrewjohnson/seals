@@ -3201,7 +3201,8 @@ def preferred_flows_from_prior(prior, loss_cells, gain_cells, support, numerics)
     info = {'status': 'ok', 'forced_zero_counts': [], 'fit_iterations_counts': 0, 'fit_residual_counts': 0.0, 'rounding': ''}
     if loss_cells.sum() == 0:
         return np.zeros((n, n), dtype=np.int64), info
-    feasibility = support_feasibility(loss_cells, gain_cells, support)
+    # Whole-cell margins must balance exactly: at a billion cells a one-cell imbalance is within any relative tolerance but is still a cell.
+    feasibility = support_feasibility(loss_cells, gain_cells, support, equal_total_tolerance=0)
     info['forced_zero_counts'] = feasibility['forced_zero']
     if feasibility['status'] != 'feasible':
         info['status'] = 'count margins infeasible on pair support: ' + feasibility['detail']
@@ -3328,9 +3329,14 @@ def place_net_change_in_cell(request, start, layers, coefficients, layer_types, 
                 kind = 'hectare margins infeasible on pair support' if feasibility['status'] == 'infeasible' else 'numerical failure in hectare support check'
                 record['status'] = 'refused: ' + kind + ': ' + feasibility['detail']
                 return start, False
-            fitted, iterations, residual, converged = fit_to_margins(prior, loss, gain, feasibility['reduced_support'],
+            # The fit targets the margins the support check judged: the gains scaled to the loss total, a change within equal_total_tolerance.
+            # The working and requested hectares are not changed, and the fit's gap to the unscaled working margins is recorded beside it.
+            fit_gain = gain * (loss.sum() / gain.sum())
+            fitted, iterations, residual, converged = fit_to_margins(prior, loss, fit_gain, feasibility['reduced_support'],
                                                                      numerics['fit_tolerance_normalized'] * loss.sum(), numerics['max_iterations'])
-            record.update({'hectare_fit': fitted, 'hectare_fit_iterations': iterations, 'hectare_fit_residual_ha': residual})
+            gap = max(np.abs(fitted.sum(axis=1) - loss).max(), np.abs(fitted.sum(axis=0) - gain).max())
+            record.update({'hectare_fit': fitted, 'hectare_fit_iterations': iterations, 'hectare_fit_residual_ha': residual, 'hectare_fit_gain_ha': fit_gain,
+                           'hectare_fit_gap_to_working_ha': float(gap)})
             if not converged:
                 record['status'] = 'refused: numerical failure: hectare fit did not converge (residual %.3g ha after %d iterations)' % (residual, iterations)
                 return start, False
