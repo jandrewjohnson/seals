@@ -755,3 +755,56 @@ def test_experimental_rules_are_repeatable_and_need_the_right_arguments(square):
         allocate_with([4., 4., -5., -3.], lulc, layers, 'controlled_proportional_repaired', history)
     with pytest.raises(NameError):
         seals_utils.transition_prior(np.ones(2), np.ones(2), np.ones((2, 2), bool), -np.ones((2, 2)), .5)
+
+
+def assert_refusal_reported(report, request, status):
+    """Every class with a nonzero request is unmet with the refusal as its reason, however small the request. Zero requests stay met."""
+    nonzero = np.asarray(request) != 0
+    assert status.startswith('refused: ')
+    assert not report.met[nonzero].any() and (report.reason[nonzero] == status).all()
+    assert report.met[~nonzero].all() and (report.reason[~nonzero] == '').all()
+
+
+@pytest.mark.parametrize('rule', PRIOR_RULES)
+@pytest.mark.parametrize('forbidden, signed_ha', [([(1, 3), (1, 4)], [-1.0, -1.0, 1.0, 1.0]), ([(1, 3), (1, 4)], [-1.0, -2.0, 1.5, 1.5]),
+                                                ([(1, 3), (1, 4)], [-1.0, -1.0, 2.0, 0.0])])
+def test_a_refused_cell_reports_every_nonzero_request_unmet_even_within_one_cell(rule, forbidden, signed_ha):
+    # Class 1 may become nothing that gains, so the cell is refused. Every request is within the one-hectare tolerance of a cell.
+    lulc, layers = four_class_square(forbidden)
+    projected, report, diagnostics = allocate_with(signed_ha, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_repaired' else None)
+    assert np.array_equal(projected, lulc)
+    assert_refusal_reported(report, signed_ha, diagnostics[0]['status'])
+
+
+@pytest.mark.parametrize('rule', PRIOR_RULES)
+def test_a_count_infeasible_refusal_is_reported_when_requests_are_within_the_largest_cell(rule):
+    lulc, layers = four_class_square([(1, 3)])
+    ha = np.ones(lulc.shape)
+    ha[7, 7] = 2.0
+    request = [-1.5, -1.5, 1.5, 1.5]
+    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_repaired' else None, ha=ha)
+    assert diagnostics[0]['status'].startswith('refused: count margins infeasible')
+    assert np.array_equal(projected, lulc)
+    assert_refusal_reported(report, request, diagnostics[0]['status'])
+
+
+@pytest.mark.parametrize('rule', PRIOR_RULES)
+def test_a_refusal_in_a_later_pass_leaves_the_cell_unchanged_and_reported(rule):
+    # Pass 1 places 3 cells. The unequal areas then ask pass 2 for two cells out of class 2, which may become only class 1, which gains one.
+    lulc = np.array([[3, 1, 1, 4], [4, 2, 3, 1], [3, 1, 4, 4], [3, 1, 1, 2]])
+    ha = np.array([[3., 1, 1, 1], [2, 1, 3, 3], [3, 3, 1, 1], [1, 3, 3, 1]])
+    layers = layers_allowing(lulc, 4, [(2, 4), (1, 4), (2, 3)])
+    request = [1.25, -3.75, -2.25, 4.75]
+    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_repaired' else None, ha=ha)
+    passes = diagnostics[0]['passes']
+    assert len(passes) == 2 and passes[0]['placed_cells'] == 3
+    assert passes[1]['loss_cells'].tolist() == [0, 2, 1, 0] and passes[1]['gain_cells'].tolist() == [1, 0, 0, 2]
+    assert diagnostics[0]['status'].startswith('refused: count margins infeasible')
+    assert np.array_equal(projected, lulc)
+    assert_refusal_reported(report, request, diagnostics[0]['status'])
+
+
+def test_rounding_falls_back_to_unsnapped_values_when_snapping_leaves_no_completion():
+    exact = np.array([[.35, .35, .30], [.65, .65, .70]])
+    cells, status = seals_utils.round_to_margins(exact, [1, 2], [1, 1, 1], np.ones((2, 3), bool), snap_tolerance=.4)
+    assert status == 'unsnapped' and cells.tolist() == [[0, 1, 0], [1, 0, 1]]

@@ -3419,7 +3419,8 @@ def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, v
             class is not met. Shown to be impossible for any whole-cell net allocation with these scores and this mask: 'loss exceeds the land that may
             change', 'impossible with these scores and requests' (the class itself), 'impossible together with the other requests'. The request's own
             fault: 'request does not balance' (the classes on the larger side). Otherwise the procedure missed it and nothing shows that it is impossible:
-            'not placed by this split, not shown impossible' or 'whole cells, not shown impossible'.
+            'not placed by this split, not shown impossible' or 'whole cells, not shown impossible'. In a coarse cell an experimental rule refused,
+            every class with a nonzero request is not met, however small the request, and its reason is the refusal.
     """
     if from_to_rule not in ('proportional', 'proportional_repaired') + PRIOR_FROM_TO_RULES:
         raise NameError('from_to_rule must be proportional, proportional_repaired, ' + ', '.join(PRIOR_FROM_TO_RULES) + ', not ' + str(from_to_rule))
@@ -3455,8 +3456,10 @@ def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, v
         initial, final = [np.array([area[a == i].sum() for i in class_ids]) for a in (start, result)]
         met = np.abs(final - initial - request) <= tolerance + 1e-6
         reasons = [''] * n
-        if not met.all() and record['status'] != 'ok':
-            reasons = [record['status'] if not met[k] else '' for k in range(n)]
+        if record['status'] != 'ok':
+            # A refused cell is left unchanged, so a request within one cell would otherwise look met.
+            met &= request == 0
+            reasons = [record['status'] if request[k] != 0 else '' for k in range(n)]
         elif not met.all():
             group_ha = np.array([area[group_of_cell == g].sum() for g in range(len(donor))])
             stock = np.array([area[(start == i) & (valid == 1)].sum() for i in class_ids])
