@@ -224,10 +224,17 @@ def combined_trained_coefficients(p):
     p.combined_calibration_file_path = os.path.join(p.cur_dir, 'trained_coefficients_' + current_project_name + '.csv')
 
     if p.run_this:
+        block_indices = hb.get_global_block_list_indices_from_block_size(p.processing_resolution)
+        tile_coefficient_paths = []
+        for block_index in block_indices:
+            tile = str(block_index[0]) + '_' + str(block_index[1])
+            tile_path = os.path.join(calibration_dir, tile, 'calibration_zones', 'trained_coefficients_zone_' + tile + '.csv')
+            if hb.path_exists(tile_path):
+                tile_coefficient_paths.append(tile_path)
 
-        if not hb.path_exists(p.combined_calibration_file_path):
+        # A stored combined table is reused only if it was built from exactly these tile tables (raises if stale).
+        if not seals_utils.check_combined_coefficients_cache(p, p.combined_calibration_file_path, tile_coefficient_paths):
 
-            block_indices = hb.get_global_block_list_indices_from_block_size(p.processing_resolution)
 
             extant_block_calibration_paths = []
 
@@ -270,6 +277,7 @@ def combined_trained_coefficients(p):
                 hb.log('Imposed presence constraints on: ' + ', '.join(protected))
 
             df.to_csv(p.combined_calibration_file_path)
+            seals_utils.write_combined_coefficients_provenance(p, p.combined_calibration_file_path, tile_coefficient_paths)
 
 
 
@@ -365,6 +373,11 @@ def calibration(p):
     except:
         blocks_lists_already_exist = False
 
+    calibration_method = seals_utils.resolve_calibration_allocation_method(p)
+    if all(hb.path_exists(i) for i in p.combined_block_lists_paths.values()):
+        # Block lists pruned under another method are refused (projection prunes by per-pixel net change).
+        seals_utils.check_calibration_block_lists_cache(p, p.cur_dir)
+
     if blocks_lists_already_exist:
         fine_blocks_list = list(hb.file_to_python_object(os.path.join(p.cur_dir, 'fine_blocks_list.csv'), '2d_list'))
         coarse_blocks_list = list(hb.file_to_python_object(os.path.join(p.cur_dir, 'coarse_blocks_list.csv'), '2d_list'))
@@ -441,6 +454,17 @@ def calibration(p):
         for c, block in enumerate(old_coarse_blocks_list):
             progress_percent = float(c) / float(len(old_coarse_blocks_list)) * 100.0
             print ( 'Percent finished: ' + str(progress_percent), end='\r', flush=False)
+            if calibration_method == 'projection':
+                # The projection fit requests per-pixel net hectares; the coarse differences below use a uniform pixel
+                # area, so a count-neutral move between pixels of different area reads as no change there.
+                if seals_utils.block_has_observed_net_change(p, old_fine_blocks_list[c], old_coarse_blocks_list[c]):
+                    fine_blocks_list.append(old_fine_blocks_list[c])
+                    coarse_blocks_list.append(old_coarse_blocks_list[c])
+                    processing_blocks_list.append(old_processing_blocks_list[c])
+                    global_fine_blocks_list.append(old_global_fine_blocks_list[c])
+                    global_coarse_blocks_list.append(old_global_coarse_blocks_list[c])
+                    global_processing_blocks_list.append(old_global_processing_blocks_list[c])
+                continue
             skip = []
             current_coarse_change_rasters = []
             for class_label in p.class_labels:
@@ -466,8 +490,23 @@ def calibration(p):
                 global_processing_blocks_list.append(old_global_processing_blocks_list[c])
 
         # Write the blockslists to csvs to avoid future reprocessing (actually is quite slow (2 mins) when 64000 tiles).
+        # Write the PRUNED lists: combined_block_lists_dict was built before pruning and still holds the unpruned ones, so a
+        # resumed run used to calibrate the zones the first run had left out.
+        combined_block_lists_dict = {
+            'fine_blocks_list': fine_blocks_list,
+            'coarse_blocks_list': coarse_blocks_list,
+            'processing_blocks_list': processing_blocks_list,
+            'global_fine_blocks_list': global_fine_blocks_list,
+            'global_coarse_blocks_list': global_coarse_blocks_list,
+            'global_processing_blocks_list': global_processing_blocks_list,
+        }
+        if calibration_method == 'projection' and len(fine_blocks_list) == 0:
+            raise NameError("No calibration tile has observed net change between " + str(p.training_start_year) + ' and '
+                            + str(p.training_end_year) + " in this AOI, so 'projection' has nothing to fit and no coefficients are "
+                            'written. Use another AOI or training period, or the default change_matrix method.')
         for block_name, block_list in combined_block_lists_dict.items():
             hb.python_object_to_csv(block_list, os.path.join(p.cur_dir, block_name + '.csv'), '2d_list')
+        seals_utils.write_calibration_block_lists_provenance(p, p.cur_dir)
 
     else:
         fine_blocks_list = list(hb.file_to_python_object(os.path.join(p.cur_dir, 'fine_blocks_list.csv'), '2d_list'))
@@ -497,7 +536,8 @@ def calibration(p):
     for c, fine_block in enumerate(old_fine_blocks_list):
         tile_dir = str(fine_block[4]) + '_' + str(fine_block[5])
         expected_path = os.path.join(p.cur_dir, tile_dir, 'calibration_zones', 'trained_coefficients_zone_' + tile_dir + '.csv')
-        if not hb.path_exists(expected_path):
+        # A stored tile is skipped only if it was made under the current calibration settings; a mismatch raises.
+        if not seals_utils.check_calibration_cache(p, expected_path):
             fine_blocks_list.append(old_fine_blocks_list[c])
             coarse_blocks_list.append(old_coarse_blocks_list[c])
             processing_blocks_list.append(old_processing_blocks_list[c])
@@ -936,12 +976,383 @@ def calibration_zones_logit(passed_p=None):
 
 
 
+def search_calibration_coefficients(p, spatial_regressors_df, starting_coefficients_2d, change_class_labels, evaluate, plot_class_labels=None):
+    """The calibration coefficient search, shared by both calibration allocation methods; only evaluate differs.
+
+    Per generation: one +/- additive_coefficients_modulo try per (additive or gaussian regressor, coefficient row), a ranked
+    combination pass with scaling permutations, and one final evaluation of the kept coefficients. A candidate's score is
+    total_change / (overall_similarity_score + 1), maximised. Writes trained_coefficients_gen<i>.csv per generation.
+
+    Args:
+        spatial_regressors_df (DataFrame): the starting coefficient table (names, data_location, type, class columns).
+        starting_coefficients_2d (ndarray): rows = change_class_labels, columns = regressors.
+        change_class_labels (list): class id of each coefficient row.
+        evaluate (callable): coefficients_2d -> (overall_similarity_score, lulc_projected_array, overall_similarity_plot,
+            class_similarity_scores, class_similarity_plots).
+        plot_class_labels (list): label of each class similarity plot, in the order evaluate returns them; defaults to
+            p.class_labels (the change-matrix allocator returns one per class).
+
+    Returns:
+        tuple: (best coefficients_2d, projected map of the final evaluation, output table of the last generation)
+    """
+    plot_class_labels = p.class_labels if plot_class_labels is None else plot_class_labels
+    generation_best_parameters = None
+    additive_coefficients_modulo = 1.
+    p.generation_parameters = OrderedDict()
+    p.generation_parameter_notations = OrderedDict()
+    for generation_id in range(p.num_generations):
+        hb.log('Starting generation ' + str(generation_id) + ' for location ' + str(p.fine_blocks_list))
+        p.generation_parameters[generation_id] = OrderedDict()
+        p.generation_parameter_notations[generation_id] = OrderedDict()
+
+
+        # The first entry (try 0) always refers to the generation's starting parameters
+        if generation_best_parameters is None:
+            p.generation_parameters[generation_id][0] = np.copy(starting_coefficients_2d)
+            p.generation_parameter_notations[generation_id][0] = {'new_coefficient': '', 'old_coefficient': '', 'spatial_layer_label': '', 'spatial_layer_id': '', 'change_class_id': '', 'change_class_label': '', 'spatial_layer_type': ''}
+
+        else:
+            p.generation_parameters[generation_id][0] = np.copy(generation_best_parameters)
+            p.generation_parameter_notations[generation_id][0] = {'new_coefficient': '', 'old_coefficient': '', 'spatial_layer_label': '', 'spatial_layer_id': '', 'change_class_id': '', 'change_class_label': '', 'spatial_layer_type': ''}
+
+
+
+        # Mixed methods here: Eventually this should work with the scenarios tree input structure.
+        # p.change_class_labels_list = [int(i.split('_')[1]) for i in spatial_regressors_df.columns[3:]]
+        p.change_class_labels = np.asarray(change_class_labels, dtype=np.int64)  # Rows of the coefficient matrix, in order.
+
+        # NOTE: This and the previous 3 attempts dealt with what I think is an inconsistency on how load_geotiff_chunk_by_cr_size deals with datatypes. Updating the environment made the 2nd one fail until I took out the datatype argument. I think it was expecting a gdal number.
+        lulc_baseline_array = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.training_start_year], p.fine_blocks_list, output_path=p.lulc_baseline_path).astype(np.int64)
+        # lulc_baseline_array = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths['lulc_esa_simplified_' + str(p.training_start_year)], p.fine_blocks_list, datatype=np.int64, output_path=p.lulc_baseline_path).astype(np.int64)
+        # lulc_baseline_array = hb.load_geotiff_chunk_by_cr_size(p.training_start_year_simplified_lulc_path, p.fine_blocks_list, datatype=np.int64, output_path=p.lulc_baseline_path).astype(np.int64)
+
+        # Load spatial_regressors
+
+        # # Consider adding a function like this to avoid all the loading bloat.
+        # seals_utils.load_zone_fast_inputs(p)
+
+        spatial_layer_names = spatial_regressors_df['spatial_regressor_name'].values
+        spatial_layer_paths = spatial_regressors_df['data_location'].values
+        spatial_layer_types = spatial_regressors_df['type'].values
+
+
+        spatial_layer_types_to_codes = {'multiplicative': 1,
+                                        'additive': 2,
+                                        }
+        # QUIRCK, adjacency is really just additive with preprocessing.
+        # LEARNING POINT, Here I could have used the set-concatenate function of |=
+        spatial_layer_types_to_codes.update({'gaussian_' + str(sigma): 2 for sigma in p.gaussian_sigmas_to_test})
+
+
+
+        spatial_layer_function_types_1d = np.asarray([spatial_layer_types_to_codes[i] for i in spatial_layer_types], np.int64)
+
+        # p.spatial_layer_chunk_paths = []
+        # for c, path in enumerate(spatial_layer_paths):
+        #     if spatial_regressors_df['type'].values[c] == 'gaussian_parametric_1':
+        #         _, class_id, _, sigma = spatial_regressors_df['spatial_regressor_name'].values[c].split('_')
+        #         filename = os.path.split(path)[1]
+        #         spatial_chunk_path = os.path.join(p.cur_dir, os.path.split(spatial_regressors_df['data_location'].values[c])[1])
+        #         # spatial_chunk_path = os.path.join(p.cur_dir, spatial_regressors_df['spatial_regressor_name'].values[c] + '.tif')
+        #         if not os.path.exists(spatial_chunk_path):
+        #             # hb.load_geotiff_chunk_by_cr_size(path, p.fine_blocks_list)
+        #             hb.load_geotiff_chunk_by_cr_size(path, p.fine_blocks_list, output_path=spatial_chunk_path)
+        #         p.spatial_layer_chunk_paths.append(spatial_chunk_path)
+        #
+        # spatial_layer_chunk_counter = 0
+        # for c, class_label in enumerate(spatial_regressors_df['spatial_regressor_name'].values):
+        #     if spatial_regressors_df['type'].values[c] == 'gaussian_parametric_1':
+        #         _, class_id, _, sigma = class_label.split('_')
+        #
+        #         kernel_path = os.path.join(p.generated_kernels_dir, 'gaussian_' + str(sigma) + '.tif')
+        #         output_path = os.path.join(p.cur_dir, class_label + '_convolution.tif')
+        #
+        #         # NOTE, fft_gaussian has to write to disk, which i think i have to embrace.
+        #         if not os.path.exists(output_path):
+        #             seals_utils.fft_gaussian(p.spatial_layer_chunk_paths[spatial_layer_chunk_counter], kernel_path, output_path, -9999.0, True)
+        #
+        #         spatial_layer_chunk_counter += 1
+
+        # hb.clip_raster_by_cr_size(p.lulc_baseline_input.path, p.fine_blocks_list, p.lulc_baseline_path)
+
+        # Load things that dont ever change over generations or final run
+        hectares_per_grid_cell = hb.load_geotiff_chunk_by_cr_size(p.aoi_ha_per_cell_fine_path, p.fine_blocks_list).astype(np.float64)
+
+
+        # Generate tries by +/- on each of the IxJ adjacency parameters
+        try_id = 1 # Not zero because zero is the generation starting param
+        for spatial_layer_id, spatial_layer_label in enumerate(spatial_layer_names):
+            for change_class_id, change_class_label in enumerate(p.change_class_labels):
+                if spatial_layer_types[spatial_layer_id] == 'additive' or spatial_layer_types[spatial_layer_id][0:8] == 'gaussian':
+                    # QUIRK, notice that we copy the generation starting parameters EACH TIME we update a parameter. This is so that we have a fresh, unmodified set for the single thing we change.
+                    # Increment it down
+                    p.generation_parameters[generation_id][try_id] = np.copy(p.generation_parameters[generation_id][0])
+                    new_coefficient = p.generation_parameters[generation_id][0][change_class_id, spatial_layer_id] - additive_coefficients_modulo
+                    p.generation_parameters[generation_id][try_id][change_class_id, spatial_layer_id] = new_coefficient
+                    p.generation_parameter_notations[generation_id][try_id] = {'new_coefficient': new_coefficient, 'old_coefficient': new_coefficient + additive_coefficients_modulo, 'spatial_layer_label': spatial_layer_label, 'spatial_layer_id': spatial_layer_id, 'change_class_id': change_class_id, 'change_class_label': change_class_label, 'spatial_layer_type': spatial_layer_types[spatial_layer_id]}
+
+                    try_id += 1
+
+                    # Increment it up
+                    p.generation_parameters[generation_id][try_id] = np.copy(p.generation_parameters[generation_id][0])
+                    new_coefficient = p.generation_parameters[generation_id][0][change_class_id, spatial_layer_id] + additive_coefficients_modulo
+                    p.generation_parameters[generation_id][try_id][change_class_id, spatial_layer_id] = new_coefficient
+
+                    p.generation_parameter_notations[generation_id][try_id] = {'new_coefficient': new_coefficient, 'old_coefficient': new_coefficient - additive_coefficients_modulo, 'spatial_layer_label': spatial_layer_label, 'spatial_layer_id': spatial_layer_id, 'change_class_id': change_class_id, 'change_class_label': change_class_label, 'spatial_layer_type': spatial_layer_types[spatial_layer_id]}
+
+                    try_id += 1
+                elif spatial_layer_types[spatial_layer_id] == 'multiplicative':
+                    pass
+                    # # Increment it down
+                    # p.generation_parameters[generation_id][try_id] = np.copy(p.generation_parameters[generation_id][0])
+                    # p.generation_parameters[generation_id][try_id][change_class_id, spatial_layer_id] \
+                    #     = p.generation_parameters[generation_id][0][change_class_id, spatial_layer_id] * multiplicative_coefficients_modulo
+                    # try_id += 1
+                    #
+                    # # Increment it up
+                    # p.generation_parameters[generation_id][try_id] = np.copy(p.generation_parameters[generation_id][0])
+                    # p.generation_parameters[generation_id][try_id][change_class_id, spatial_layer_id] \
+                    #     = p.generation_parameters[generation_id][0][change_class_id, spatial_layer_id] / multiplicative_coefficients_modulo
+
+        benchmark_score = None
+        current_best_score = 1e+100
+
+        try_scores = OrderedDict()
+        try_coefficients = OrderedDict()
+
+        # Run the model repeatedly, iterating through individual parameter changes
+        hb.debug('Starting to run allocation iteratively for individual parameter changes. ')
+        for k, spatial_layer_coefficients_2d in p.generation_parameters[generation_id].items():
+            p.call_string = str(k) + '_' + str(generation_id)
+
+
+            # Run the model repeatedly, iterating through individual parameter changes
+            overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots = \
+                evaluate(spatial_layer_coefficients_2d)
+
+            # Calculate score adjusting for number of predicted chagnes
+
+            # TODOO Review this logic
+            new_array = lulc_baseline_array - lulc_projected_array
+            uniques = hb.enumerate_array_as_odict(new_array)
+            total_change = sum([v for kk, v in uniques.items() if kk != 0])
+            weighted_score = total_change / (overall_similarity_score + 1)
+
+            hb.log('  Sweep found score ' + str(weighted_score) + ' for ' + str(p.generation_parameter_notations[generation_id][k]['spatial_layer_label']) +
+                   ' with coeff ' + str(p.generation_parameter_notations[generation_id][k]['new_coefficient']) + ' on class '
+                   + str(p.generation_parameter_notations[generation_id][k]['change_class_label']) + ' for try ' + str(k) + ' on generation ' + str(generation_id))
+            try_scores[k] = weighted_score
+
+        # Iterate through all score-improving changes from best to worst, seeing if they further improve the score in conjunction.
+        hb.log('Iterating through all scores based on intial sweep value, testing to see if they make improvements in combination.')
+        ranked_tries = OrderedDict(sorted(try_scores.items(), key=lambda x: x[1], reverse=True))
+        best_score = 0
+        starting_spatial_layer_coefficients_2d = copy.deepcopy(p.generation_parameters[generation_id][0])
+        kept_spatial_layer_coefficients_2d = copy.deepcopy(p.generation_parameters[generation_id][0])
+
+        for k, score in ranked_tries.items():
+            changed_spatial_layer_coefficients_2d = p.generation_parameters[generation_id][k]
+            current_spatial_layer_coefficients_2d = np.where(changed_spatial_layer_coefficients_2d != starting_spatial_layer_coefficients_2d,
+                                                             changed_spatial_layer_coefficients_2d,
+                                                             kept_spatial_layer_coefficients_2d)
+
+            overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots = \
+                evaluate(current_spatial_layer_coefficients_2d)
+
+            new_array = lulc_baseline_array - lulc_projected_array
+            uniques = hb.enumerate_array_as_odict(new_array)
+            total_change = sum([v for k, v in uniques.items() if k != 0])
+            weighted_score = total_change / (overall_similarity_score + 1)
+
+            hb.log('  Score iterate found score ' + str(weighted_score) + ' for ' + str(p.generation_parameter_notations[generation_id][k]['spatial_layer_label']) +
+                   ' with coeff ' + str(p.generation_parameter_notations[generation_id][k]['new_coefficient']) + ' on class '
+                   + str(p.generation_parameter_notations[generation_id][k]['change_class_label']) + ' for try ' + str(k) + ' on generation ' + str(generation_id))
+
+            if weighted_score > best_score:
+                kept_spatial_layer_coefficients_2d = copy.deepcopy(current_spatial_layer_coefficients_2d)
+
+                best_score = weighted_score
+
+                hb.log('    Score improved by adding in ' + str(p.generation_parameter_notations[generation_id][k]['spatial_layer_label']) +
+                   ' with coeff ' + str(p.generation_parameter_notations[generation_id][k]['new_coefficient']) + ' on class '
+                   + str(p.generation_parameter_notations[generation_id][k]['change_class_label']))
+
+                # while True:
+                for permutation_coefficient in [0.00001, 0.0001, 0.001, .01, .1, .5, .75, 1.5, 2, 10, 100, 1000, 10000, 100000]:
+                    current_spatial_layer_coefficients_2d = np.where(changed_spatial_layer_coefficients_2d != starting_spatial_layer_coefficients_2d,
+                                                                     changed_spatial_layer_coefficients_2d - additive_coefficients_modulo * permutation_coefficient,
+                                                                     kept_spatial_layer_coefficients_2d)
+
+                    overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots = \
+                        evaluate(current_spatial_layer_coefficients_2d)
+
+                    new_array = lulc_baseline_array - lulc_projected_array
+                    uniques = hb.enumerate_array_as_odict(new_array)
+                    total_change = sum([v for k, v in uniques.items() if k != 0])
+                    weighted_score_1 = total_change / (overall_similarity_score + 1)
+
+                    if weighted_score_1 > best_score:
+                        kept_spatial_layer_coefficients_2d = copy.deepcopy(current_spatial_layer_coefficients_2d)
+                        best_score = weighted_score_1
+                        hb.log('      Found improvement in permutations by further scaling ' +
+                               str(p.generation_parameter_notations[generation_id][k]['spatial_layer_label'])
+                               + ' coefficient by ' + str(permutation_coefficient))
+
+
+                    current_spatial_layer_coefficients_2d = np.where(changed_spatial_layer_coefficients_2d != starting_spatial_layer_coefficients_2d,
+                                                                     changed_spatial_layer_coefficients_2d + additive_coefficients_modulo * permutation_coefficient,
+                                                                     kept_spatial_layer_coefficients_2d)
+
+                    overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots = \
+                        evaluate(current_spatial_layer_coefficients_2d)
+
+
+                    new_array = lulc_baseline_array - lulc_projected_array
+                    uniques = hb.enumerate_array_as_odict(new_array)
+                    total_change = sum([v for k, v in uniques.items() if k != 0])
+                    weighted_score_2 = total_change / (overall_similarity_score + 1)
+
+                    if weighted_score_2 > best_score:
+                        kept_spatial_layer_coefficients_2d = copy.deepcopy(current_spatial_layer_coefficients_2d)
+                        best_score = weighted_score_2
+                        hb.log('      SECOND PASS Found improvement in permutations by further scaling ' +
+                               str(p.generation_parameter_notations[generation_id][k]['spatial_layer_label'])
+                               + ' coefficient by ' + str(permutation_coefficient))
+
+
+        # After finding best parameters, need to run 1 last time at the end of the generation to save the right layer.
+        overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots = \
+            evaluate(kept_spatial_layer_coefficients_2d)
+
+
+        if p.write_calibration_generation_arrays:
+            p.lulc_projected_gen_path = os.path.join(p.cur_dir, 'lulc_projected_array_gen' + str(generation_id) + '.tif')
+            hb.save_array_as_geotiff(lulc_projected_array, p.lulc_projected_gen_path, p.lulc_baseline_path, ndv=-9999., data_type=1)
+
+            p.overall_similarity_plot_path = os.path.join(p.cur_dir, 'overall_similarity_plot_gen' + str(generation_id) + '.tif')
+            hb.save_array_as_geotiff(overall_similarity_plot, p.overall_similarity_plot_path, p.lulc_baseline_path, ndv=-9999., data_type=6)
+
+            for c, plot in enumerate(class_similarity_plots):
+                class_similarity_plot_path = os.path.join(p.cur_dir, 'class_' + plot_class_labels[c] + '_similarity_plot.tif')
+                hb.save_array_as_geotiff(plot, class_similarity_plot_path, p.lulc_baseline_path, ndv=-9999., data_type=6)
+
+        # Update for best at end of generation
+        generation_best_parameters = copy.deepcopy(kept_spatial_layer_coefficients_2d)
+
+
+        output_df_2 = copy.deepcopy(spatial_regressors_df)
+        for c, class_name in enumerate(p.seals_class_names):
+            output_df_2[class_name] = generation_best_parameters[c, 0:]
+
+        output_df_2.to_csv(os.path.join(p.cur_dir, 'trained_coefficients_gen' + str(generation_id) + '.csv'), index=False)
+    return generation_best_parameters, lulc_projected_array, output_df_2
+
+
+def calibration_zones_projection(p, final_coefficients_path):
+    """Projection-matched calibration of one tile: candidates are scored on the projection allocator's maps.
+
+    Requests are the observed signed net hectares per changing class and coarse cell between the training start and end
+    maps (per-pixel areas). Predictors are the start-year land-cover products (static regressors as listed). The starting
+    table gets the presence constraints projection imposes (apply_presence_constraints with this project's protected
+    classes, as prepare_allocation_coefficients does); the search changes only additive and gaussian rows, so the
+    constraints hold for every candidate. Placement is restricted by the opening map only (start != ndv), as in the first
+    projection step. A cell observed at the start but not at the end is refused: its outcome is unknown, and the blurred
+    fit term would otherwise read it as an observed class. Layer loading, coefficient layout, allocator call,
+    allow_contracting and loss sigma are the projection's own (load_projection_spatial_layers, select_coefficient_columns,
+    run_projection_allocator). The search and its score are the shared search_calibration_coefficients. Writes the
+    coefficients in the usual format, the projected map, the request table and the provenance sidecar.
+    """
+    starting_coefficients_path = p.local_data_regressors_starting_values_path
+    spatial_regressors_by_name = pd.read_csv(starting_coefficients_path, index_col=0)
+    seals_utils.apply_warm_start_coefficients(p, spatial_regressors_by_name)
+    spatial_regressors_df = spatial_regressors_by_name.reset_index()
+    additional_protected = seals_utils.resolve_additional_protected_class_labels(p)
+    spatial_regressors_df = seals_utils.apply_presence_constraints(spatial_regressors_df, p.all_class_labels, p.changing_class_labels,
+                                                                   additional_protected)
+    p.lulc_baseline_path = os.path.join(p.cur_dir, 'lulc_baseline.tif')
+    p.fine_match_path = p.lulc_baseline_path
+    p.loss_function_sigma = np.float64(7.0)
+    p.call_string = ''
+
+    dated_df, predictor_records = seals_utils.date_lulc_derived_regressors(p, spatial_regressors_df, p.training_start_year)
+    starting_coefficients_2d = select_coefficient_columns(p, spatial_regressors_df)
+
+    n_c, n_r = int(p.fine_blocks_list[2]), int(p.fine_blocks_list[3])
+    coarse_n_c, coarse_n_r = int(p.coarse_blocks_list[2]), int(p.coarse_blocks_list[3])
+    aspect_ratio = n_r // coarse_n_r
+    if aspect_ratio * coarse_n_r != n_r or (n_c // coarse_n_c) != aspect_ratio or aspect_ratio * coarse_n_c != n_c:
+        raise NameError('Fine block ' + str(p.fine_blocks_list) + ' is not a whole number of coarse cells ' + str(p.coarse_blocks_list))
+
+    lulc_start_array = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.training_start_year], p.fine_blocks_list, output_path=p.lulc_baseline_path).astype(np.int64)
+    lulc_end_array = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.training_end_year], p.fine_blocks_list).astype(np.int64)
+    ndv_start = hb.get_ndv_from_path(p.lulc_simplified_paths[p.training_start_year])
+    ndv_end = hb.get_ndv_from_path(p.lulc_simplified_paths[p.training_end_year])
+    start_observed = lulc_start_array != ndv_start
+    end_missing = start_observed & (lulc_end_array == ndv_end)
+    if end_missing.any():
+        raise NameError(str(int(end_missing.sum())) + ' cells of tile ' + os.path.basename(os.path.dirname(p.cur_dir)) + ' have a '
+                        + str(p.training_start_year) + ' class but no ' + str(p.training_end_year) + ' class. Projection-matched '
+                        'calibration does not support end-only missing observations: placement may use these cells, but their '
+                        'outcome is unknown and the blurred fit term has no way to leave them out. No result is written.')
+    # The opening-map mask of the first projection step (allocation(): base map != ndv; calibration has no earlier step).
+    valid_mask_array = np.where(start_observed, 1, 0).astype(np.int64)
+    hectares_per_grid_cell = hb.load_geotiff_chunk_by_cr_size(p.aoi_ha_per_cell_fine_path, p.fine_blocks_list).astype(np.float64)
+
+    requests_all, start_ha, end_ha = seals_utils.observed_net_requests_ha(lulc_start_array, lulc_end_array, hectares_per_grid_cell,
+                                                                         valid_mask_array, list(p.all_class_indices), aspect_ratio)
+    changing_positions = [list(p.all_class_indices).index(k) for k in p.changing_class_indices]
+    coarse_change_3d = np.ascontiguousarray(requests_all[changing_positions], dtype=np.float64)
+
+    _, spatial_layer_function_types_1d, spatial_layers_3d = load_projection_spatial_layers(p, dated_df, n_r, n_c)
+    observed_lulc_array = np.where(valid_mask_array == 1, lulc_end_array, ndv_end).astype(np.int64)
+
+    def evaluate(coefficients_2d):
+        """One projection candidate: the projection allocator on the observed net requests."""
+        return run_projection_allocator(p, coarse_change_3d, lulc_start_array, spatial_layers_3d, coefficients_2d,
+                                        spatial_layer_function_types_1d, valid_mask_array, observed_lulc_array,
+                                        hectares_per_grid_cell, p.cur_dir, p.lulc_baseline_path, p.call_string)[:5]
+
+    best_2d, lulc_projected_array, output_df_2 = search_calibration_coefficients(
+        p, spatial_regressors_df, starting_coefficients_2d, p.changing_class_indices, evaluate, p.changing_class_labels)
+
+    output_df_2.to_csv(final_coefficients_path, index=False)
+    p.lulc_projected_path = os.path.join(p.cur_dir, 'lulc_projected.tif')
+    # As allocation() writes its map: class ids with 255 as no-data.
+    hb.save_array_as_geotiff(lulc_projected_array, p.lulc_projected_path, p.lulc_baseline_path, ndv=255, data_type=1)
+
+    # Requests and what the final candidate realised, every class and coarse cell, losses and non-changing classes included.
+    realised_all, _, _ = seals_utils.observed_net_requests_ha(lulc_start_array, np.asarray(lulc_projected_array, dtype=np.int64),
+                                                              hectares_per_grid_cell, valid_mask_array, list(p.all_class_indices), aspect_ratio)
+    rows = []
+    for i, k in enumerate(p.all_class_indices):
+        for r in range(coarse_n_r):
+            for c in range(coarse_n_c):
+                passed = float(requests_all[i, r, c]) if k in p.changing_class_indices else 0.0
+                rows.append({'class_id': int(k), 'class_label': p.all_class_labels[i], 'coarse_row': r, 'coarse_col': c,
+                             'changing': bool(k in p.changing_class_indices), 'start_ha': float(start_ha[i, r, c]),
+                             'end_ha': float(end_ha[i, r, c]), 'observed_net_ha': float(requests_all[i, r, c]),
+                             'request_passed_ha': passed, 'realised_net_ha': float(realised_all[i, r, c]),
+                             'residual_ha': passed - float(realised_all[i, r, c])})
+    requests_path = os.path.join(p.cur_dir, 'observed_net_requests_ha.csv')
+    pd.DataFrame(rows).to_csv(requests_path, index=False)
+    seals_utils.write_calibration_provenance(p, final_coefficients_path, {
+        'predictors': predictor_records, 'requests_table': requests_path,
+        'placement_pixels': int(valid_mask_array.sum()), 'pixels': int(valid_mask_array.size),
+        'pixels_missing_at_start_observed_at_end': int(((~start_observed) & (lulc_end_array != ndv_end)).sum()),
+        'protected_class_labels': seals_utils.protected_class_labels(p.all_class_labels, p.changing_class_labels, additional_protected),
+        'request_total_by_changing_class_ha': {p.changing_class_labels[i]: float(coarse_change_3d[i].sum()) for i in range(len(p.changing_class_indices))},
+        'selected_coefficients': {str(p.changing_class_labels[i]): [float(v) for v in best_2d[i]] for i in range(len(p.changing_class_indices))}})
+
+
 def calibration_zones(passed_p=None):
     p = passed_p
 
     final_coefficients_path = os.path.join(p.cur_dir, 'trained_coefficients_zone_' + os.path.split(os.path.split(p.cur_dir)[0])[1] + '.csv')
 
-    if p.run_this and not hb.path_exists(final_coefficients_path):
+    method = seals_utils.resolve_calibration_allocation_method(p) if p.run_this else None
+    if p.run_this and method == 'projection' and not seals_utils.check_calibration_cache(p, final_coefficients_path):
+        calibration_zones_projection(p, final_coefficients_path)
+    elif p.run_this and method == 'change_matrix' and not seals_utils.check_calibration_cache(p, final_coefficients_path):
         starting_coefficients_path = p.local_data_regressors_starting_values_path
         spatial_regressors_df = pd.read_csv(starting_coefficients_path)
 
@@ -976,23 +1387,7 @@ def calibration_zones(passed_p=None):
         # starting coefficients from its per-tile global coeffs (matched by calibration_block_index and
         # spatial_regressor_name) instead of the default structured prior. Default (attr unset/None) leaves
         # behavior byte-identical to stock SEALS.
-        _ws_path = getattr(p, 'warm_start_coefficients_path', None)
-        if _ws_path and hb.path_exists(_ws_path):
-            _ws_tile = os.path.basename(os.path.dirname(p.cur_dir))
-            _ws_blk = _ws_tile + '_' + str(int(p.processing_resolution)) + '_' + str(int(p.processing_resolution))
-            _ws_df = pd.read_csv(_ws_path)
-            _ws_df = _ws_df[_ws_df['calibration_block_index'].astype(str) == _ws_blk].drop_duplicates('spatial_regressor_name')
-            if len(_ws_df):
-                _ws_df = _ws_df.set_index('spatial_regressor_name')
-                _ws_cls = [c for c in spatial_regressor_starting_coefficients_read.columns if str(c).startswith('class_')]
-                for _ws_rn in spatial_regressor_starting_coefficients_read.index:
-                    if _ws_rn in _ws_df.index:
-                        for _ws_c in _ws_cls:
-                            if _ws_c in _ws_df.columns:
-                                spatial_regressor_starting_coefficients_read.loc[_ws_rn, _ws_c] = _ws_df.loc[_ws_rn, _ws_c]
-                hb.log('WARM-START: seeded tile ' + _ws_tile + ' from global coeffs (block ' + _ws_blk + ')')
-            else:
-                hb.log('WARM-START: no global coeffs for block ' + _ws_blk + '; using default prior')
+        seals_utils.apply_warm_start_coefficients(p, spatial_regressor_starting_coefficients_read)
         # spatial_regressor_starting_coefficients_read = pd.read_csv(os.path.join(p.input_dir, 'spatial_regressor_starting_coefficients.csv'), index_col=0)
         # NZ_brazil fix: pad to len(p.class_labels) rows so the array aligns with the
         # (n_all x n_all) coarse_change_matrix at line 1011 and the Cython kernel's
@@ -1097,323 +1492,32 @@ def calibration_zones(passed_p=None):
             seals_visualization_functions.plot_coarse_change_3d(p.cur_dir, observed_coarse_change_3d)
 
 
-        for generation_id in range(p.num_generations):
-            hb.log('Starting generation ' + str(generation_id) + ' for location ' + str(p.fine_blocks_list))
-            p.generation_parameters[generation_id] = OrderedDict()
-            p.generation_parameter_notations[generation_id] = OrderedDict()
+        # Load things that dont ever change over generations or final run
+        hectares_per_grid_cell = hb.load_geotiff_chunk_by_cr_size(p.aoi_ha_per_cell_fine_path, p.fine_blocks_list).astype(np.float64)
+        lulc_baseline_array = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.training_start_year], p.fine_blocks_list, output_path=p.lulc_baseline_path).astype(np.int64)
+        p.change_class_labels = np.asarray(p.all_class_indices, dtype=np.int64)
+        spatial_layer_types_to_codes = {'multiplicative': 1, 'additive': 2}
+        spatial_layer_types_to_codes.update({'gaussian_' + str(sigma): 2 for sigma in p.gaussian_sigmas_to_test})
+        spatial_layer_function_types_1d = np.asarray([spatial_layer_types_to_codes[i] for i in spatial_layer_types], np.int64)
 
+        def evaluate(coefficients_2d):
+            """One change-matrix candidate: gross transitions from the observed change matrix (the default calibration)."""
+            return calibrate_from_change_matrix(coarse_change_matrix_4d,
+                                                lulc_baseline_array,
+                                                spatial_layers_3d,
+                                                coefficients_2d,
+                                                spatial_layer_function_types_1d,
+                                                valid_mask_array,
+                                                p.change_class_labels,
+                                                observed_lulc_array,
+                                                hectares_per_grid_cell,
+                                                p.cur_dir,
+                                                p.calibration_reporting_level,
+                                                p.loss_function_sigma,
+                                                p.call_string)
 
-            # The first entry (try 0) always refers to the generation's starting parameters
-            if generation_best_parameters is None:
-                p.generation_parameters[generation_id][0] = np.copy(spatial_regressor_starting_coefficients)
-                p.generation_parameter_notations[generation_id][0] = {'new_coefficient': '', 'old_coefficient': '', 'spatial_layer_label': '', 'spatial_layer_id': '', 'change_class_id': '', 'change_class_label': '', 'spatial_layer_type': ''}
-
-            else:
-                p.generation_parameters[generation_id][0] = np.copy(generation_best_parameters)
-                p.generation_parameter_notations[generation_id][0] = {'new_coefficient': '', 'old_coefficient': '', 'spatial_layer_label': '', 'spatial_layer_id': '', 'change_class_id': '', 'change_class_label': '', 'spatial_layer_type': ''}
-
-
-
-            # Mixed methods here: Eventually this should work with the scenarios tree input structure.
-            # p.change_class_labels_list = [int(i.split('_')[1]) for i in spatial_regressors_df.columns[3:]]
-            p.change_class_labels = np.asarray(p.all_class_indices, dtype=np.int64)  # For Cythonization, load these as the "labels", which is used for writing.
-
-            # NOTE: This and the previous 3 attempts dealt with what I think is an inconsistency on how load_geotiff_chunk_by_cr_size deals with datatypes. Updating the environment made the 2nd one fail until I took out the datatype argument. I think it was expecting a gdal number.
-            lulc_baseline_array = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.training_start_year], p.fine_blocks_list, output_path=p.lulc_baseline_path).astype(np.int64)
-            # lulc_baseline_array = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths['lulc_esa_simplified_' + str(p.training_start_year)], p.fine_blocks_list, datatype=np.int64, output_path=p.lulc_baseline_path).astype(np.int64)
-            # lulc_baseline_array = hb.load_geotiff_chunk_by_cr_size(p.training_start_year_simplified_lulc_path, p.fine_blocks_list, datatype=np.int64, output_path=p.lulc_baseline_path).astype(np.int64)
-
-            # Load spatial_regressors
-
-            # # Consider adding a function like this to avoid all the loading bloat.
-            # seals_utils.load_zone_fast_inputs(p)
-
-            spatial_layer_names = spatial_regressors_df['spatial_regressor_name'].values
-            spatial_layer_paths = spatial_regressors_df['data_location'].values
-            spatial_layer_types = spatial_regressors_df['type'].values
-
-
-            spatial_layer_types_to_codes = {'multiplicative': 1,
-                                            'additive': 2,
-                                            }
-            # QUIRCK, adjacency is really just additive with preprocessing.
-            # LEARNING POINT, Here I could have used the set-concatenate function of |=
-            spatial_layer_types_to_codes.update({'gaussian_' + str(sigma): 2 for sigma in p.gaussian_sigmas_to_test})
-
-
-
-            spatial_layer_function_types_1d = np.asarray([spatial_layer_types_to_codes[i] for i in spatial_layer_types], np.int64)
-
-            # p.spatial_layer_chunk_paths = []
-            # for c, path in enumerate(spatial_layer_paths):
-            #     if spatial_regressors_df['type'].values[c] == 'gaussian_parametric_1':
-            #         _, class_id, _, sigma = spatial_regressors_df['spatial_regressor_name'].values[c].split('_')
-            #         filename = os.path.split(path)[1]
-            #         spatial_chunk_path = os.path.join(p.cur_dir, os.path.split(spatial_regressors_df['data_location'].values[c])[1])
-            #         # spatial_chunk_path = os.path.join(p.cur_dir, spatial_regressors_df['spatial_regressor_name'].values[c] + '.tif')
-            #         if not os.path.exists(spatial_chunk_path):
-            #             # hb.load_geotiff_chunk_by_cr_size(path, p.fine_blocks_list)
-            #             hb.load_geotiff_chunk_by_cr_size(path, p.fine_blocks_list, output_path=spatial_chunk_path)
-            #         p.spatial_layer_chunk_paths.append(spatial_chunk_path)
-            #
-            # spatial_layer_chunk_counter = 0
-            # for c, class_label in enumerate(spatial_regressors_df['spatial_regressor_name'].values):
-            #     if spatial_regressors_df['type'].values[c] == 'gaussian_parametric_1':
-            #         _, class_id, _, sigma = class_label.split('_')
-            #
-            #         kernel_path = os.path.join(p.generated_kernels_dir, 'gaussian_' + str(sigma) + '.tif')
-            #         output_path = os.path.join(p.cur_dir, class_label + '_convolution.tif')
-            #
-            #         # NOTE, fft_gaussian has to write to disk, which i think i have to embrace.
-            #         if not os.path.exists(output_path):
-            #             seals_utils.fft_gaussian(p.spatial_layer_chunk_paths[spatial_layer_chunk_counter], kernel_path, output_path, -9999.0, True)
-            #
-            #         spatial_layer_chunk_counter += 1
-
-            # hb.clip_raster_by_cr_size(p.lulc_baseline_input.path, p.fine_blocks_list, p.lulc_baseline_path)
-
-            # Load things that dont ever change over generations or final run
-            hectares_per_grid_cell = hb.load_geotiff_chunk_by_cr_size(p.aoi_ha_per_cell_fine_path, p.fine_blocks_list).astype(np.float64)
-
-
-            # Generate tries by +/- on each of the IxJ adjacency parameters
-            try_id = 1 # Not zero because zero is the generation starting param
-            for spatial_layer_id, spatial_layer_label in enumerate(spatial_layer_names):
-                for change_class_id, change_class_label in enumerate(p.change_class_labels):
-                    if spatial_layer_types[spatial_layer_id] == 'additive' or spatial_layer_types[spatial_layer_id][0:8] == 'gaussian':
-                        # QUIRK, notice that we copy the generation starting parameters EACH TIME we update a parameter. This is so that we have a fresh, unmodified set for the single thing we change.
-                        # Increment it down
-                        p.generation_parameters[generation_id][try_id] = np.copy(p.generation_parameters[generation_id][0])
-                        new_coefficient = p.generation_parameters[generation_id][0][change_class_id, spatial_layer_id] - additive_coefficients_modulo
-                        p.generation_parameters[generation_id][try_id][change_class_id, spatial_layer_id] = new_coefficient
-                        p.generation_parameter_notations[generation_id][try_id] = {'new_coefficient': new_coefficient, 'old_coefficient': new_coefficient + additive_coefficients_modulo, 'spatial_layer_label': spatial_layer_label, 'spatial_layer_id': spatial_layer_id, 'change_class_id': change_class_id, 'change_class_label': change_class_label, 'spatial_layer_type': spatial_layer_types[spatial_layer_id]}
-
-                        try_id += 1
-
-                        # Increment it up
-                        p.generation_parameters[generation_id][try_id] = np.copy(p.generation_parameters[generation_id][0])
-                        new_coefficient = p.generation_parameters[generation_id][0][change_class_id, spatial_layer_id] + additive_coefficients_modulo
-                        p.generation_parameters[generation_id][try_id][change_class_id, spatial_layer_id] = new_coefficient
-
-                        p.generation_parameter_notations[generation_id][try_id] = {'new_coefficient': new_coefficient, 'old_coefficient': new_coefficient - additive_coefficients_modulo, 'spatial_layer_label': spatial_layer_label, 'spatial_layer_id': spatial_layer_id, 'change_class_id': change_class_id, 'change_class_label': change_class_label, 'spatial_layer_type': spatial_layer_types[spatial_layer_id]}
-
-                        try_id += 1
-                    elif spatial_layer_types[spatial_layer_id] == 'multiplicative':
-                        pass
-                        # # Increment it down
-                        # p.generation_parameters[generation_id][try_id] = np.copy(p.generation_parameters[generation_id][0])
-                        # p.generation_parameters[generation_id][try_id][change_class_id, spatial_layer_id] \
-                        #     = p.generation_parameters[generation_id][0][change_class_id, spatial_layer_id] * multiplicative_coefficients_modulo
-                        # try_id += 1
-                        #
-                        # # Increment it up
-                        # p.generation_parameters[generation_id][try_id] = np.copy(p.generation_parameters[generation_id][0])
-                        # p.generation_parameters[generation_id][try_id][change_class_id, spatial_layer_id] \
-                        #     = p.generation_parameters[generation_id][0][change_class_id, spatial_layer_id] / multiplicative_coefficients_modulo
-
-            benchmark_score = None
-            current_best_score = 1e+100
-
-            try_scores = OrderedDict()
-            try_coefficients = OrderedDict()
-
-            # Run the model repeatedly, iterating through individual parameter changes
-            hb.debug('Starting to run allocation iteratively for individual parameter changes. ')
-            for k, spatial_layer_coefficients_2d in p.generation_parameters[generation_id].items():
-                p.call_string = str(k) + '_' + str(generation_id)
-
-                hb.debug('coarse_change_matrix_4d', coarse_change_matrix_4d.shape, coarse_change_matrix_4d.dtype)
-                hb.debug('lulc_baseline_array', lulc_baseline_array.shape, lulc_baseline_array.dtype)
-                hb.debug('spatial_layers_3d', spatial_layers_3d.shape, spatial_layers_3d.dtype)
-                hb.debug('spatial_layer_coefficients_2d', spatial_layer_coefficients_2d.shape, spatial_layer_coefficients_2d.dtype)
-                hb.debug('spatial_layer_function_types_1d', spatial_layer_function_types_1d.shape, spatial_layer_function_types_1d.dtype)
-                hb.debug('valid_mask_array', valid_mask_array.shape, valid_mask_array.dtype)
-                hb.debug('change_class_labels', p.change_class_labels.shape, p.change_class_labels.dtype)
-                hb.debug('observed_lulc_array', observed_lulc_array.shape, observed_lulc_array.dtype)
-                hb.debug('hectares_per_grid_cell', hectares_per_grid_cell.shape, hectares_per_grid_cell.dtype)
-                hb.debug('cur_dir', p.cur_dir)
-                hb.debug('calibration_reporting_level', p.calibration_reporting_level)
-                hb.debug('call_string', p.call_string)
-
-                # Run the model repeatedly, iterating through individual parameter changes
-                overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots = \
-                    calibrate_from_change_matrix(coarse_change_matrix_4d,
-                              lulc_baseline_array,
-                              spatial_layers_3d,
-                              spatial_layer_coefficients_2d,
-                              spatial_layer_function_types_1d,
-                              valid_mask_array,
-                              p.change_class_labels,
-                              observed_lulc_array,
-                              hectares_per_grid_cell,
-                              p.cur_dir,
-                              p.calibration_reporting_level,
-                              p.loss_function_sigma,
-                              p.call_string)
-
-                # Calculate score adjusting for number of predicted chagnes
-
-                # TODOO Review this logic
-                new_array = lulc_baseline_array - lulc_projected_array
-                uniques = hb.enumerate_array_as_odict(new_array)
-                total_change = sum([v for kk, v in uniques.items() if kk != 0])
-                weighted_score = total_change / (overall_similarity_score + 1)
-
-                hb.log('  Sweep found score ' + str(weighted_score) + ' for ' + str(p.generation_parameter_notations[generation_id][k]['spatial_layer_label']) +
-                       ' with coeff ' + str(p.generation_parameter_notations[generation_id][k]['new_coefficient']) + ' on class '
-                       + str(p.generation_parameter_notations[generation_id][k]['change_class_label']) + ' for try ' + str(k) + ' on generation ' + str(generation_id))
-                try_scores[k] = weighted_score
-
-            # Iterate through all score-improving changes from best to worst, seeing if they further improve the score in conjunction.
-            hb.log('Iterating through all scores based on intial sweep value, testing to see if they make improvements in combination.')
-            ranked_tries = OrderedDict(sorted(try_scores.items(), key=lambda x: x[1], reverse=True))
-            best_score = 0
-            starting_spatial_layer_coefficients_2d = copy.deepcopy(p.generation_parameters[generation_id][0])
-            kept_spatial_layer_coefficients_2d = copy.deepcopy(p.generation_parameters[generation_id][0])
-
-            for k, score in ranked_tries.items():
-                changed_spatial_layer_coefficients_2d = p.generation_parameters[generation_id][k]
-                current_spatial_layer_coefficients_2d = np.where(changed_spatial_layer_coefficients_2d != starting_spatial_layer_coefficients_2d,
-                                                                 changed_spatial_layer_coefficients_2d,
-                                                                 kept_spatial_layer_coefficients_2d)
-
-                overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots = \
-                    calibrate_from_change_matrix(coarse_change_matrix_4d,
-                              lulc_baseline_array,
-                              spatial_layers_3d,
-                              current_spatial_layer_coefficients_2d,
-                              spatial_layer_function_types_1d,
-                              valid_mask_array,
-                              p.change_class_labels,
-                              observed_lulc_array,
-                              hectares_per_grid_cell,
-                              p.cur_dir,
-                              p.calibration_reporting_level,
-                              p.loss_function_sigma,
-                              p.call_string)
-
-                new_array = lulc_baseline_array - lulc_projected_array
-                uniques = hb.enumerate_array_as_odict(new_array)
-                total_change = sum([v for k, v in uniques.items() if k != 0])
-                weighted_score = total_change / (overall_similarity_score + 1)
-
-                hb.log('  Score iterate found score ' + str(weighted_score) + ' for ' + str(p.generation_parameter_notations[generation_id][k]['spatial_layer_label']) +
-                       ' with coeff ' + str(p.generation_parameter_notations[generation_id][k]['new_coefficient']) + ' on class '
-                       + str(p.generation_parameter_notations[generation_id][k]['change_class_label']) + ' for try ' + str(k) + ' on generation ' + str(generation_id))
-
-                if weighted_score > best_score:
-                    kept_spatial_layer_coefficients_2d = copy.deepcopy(current_spatial_layer_coefficients_2d)
-
-                    best_score = weighted_score
-
-                    hb.log('    Score improved by adding in ' + str(p.generation_parameter_notations[generation_id][k]['spatial_layer_label']) +
-                       ' with coeff ' + str(p.generation_parameter_notations[generation_id][k]['new_coefficient']) + ' on class '
-                       + str(p.generation_parameter_notations[generation_id][k]['change_class_label']))
-
-                    # while True:
-                    for permutation_coefficient in [0.00001, 0.0001, 0.001, .01, .1, .5, .75, 1.5, 2, 10, 100, 1000, 10000, 100000]:
-                        current_spatial_layer_coefficients_2d = np.where(changed_spatial_layer_coefficients_2d != starting_spatial_layer_coefficients_2d,
-                                                                         changed_spatial_layer_coefficients_2d - additive_coefficients_modulo * permutation_coefficient,
-                                                                         kept_spatial_layer_coefficients_2d)
-
-                        overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots = \
-                            calibrate_from_change_matrix(coarse_change_matrix_4d,
-                                      lulc_baseline_array,
-                                      spatial_layers_3d,
-                                      current_spatial_layer_coefficients_2d,
-                                      spatial_layer_function_types_1d,
-                                      valid_mask_array,
-                                      p.change_class_labels,
-                                      observed_lulc_array,
-                                      hectares_per_grid_cell,
-                                      p.cur_dir,
-                                      p.calibration_reporting_level,
-                                      p.loss_function_sigma,
-                                      p.call_string)
-
-                        new_array = lulc_baseline_array - lulc_projected_array
-                        uniques = hb.enumerate_array_as_odict(new_array)
-                        total_change = sum([v for k, v in uniques.items() if k != 0])
-                        weighted_score_1 = total_change / (overall_similarity_score + 1)
-
-                        if weighted_score_1 > best_score:
-                            kept_spatial_layer_coefficients_2d = copy.deepcopy(current_spatial_layer_coefficients_2d)
-                            best_score = weighted_score_1
-                            hb.log('      Found improvement in permutations by further scaling ' +
-                                   str(p.generation_parameter_notations[generation_id][k]['spatial_layer_label'])
-                                   + ' coefficient by ' + str(permutation_coefficient))
-
-
-                        current_spatial_layer_coefficients_2d = np.where(changed_spatial_layer_coefficients_2d != starting_spatial_layer_coefficients_2d,
-                                                                         changed_spatial_layer_coefficients_2d + additive_coefficients_modulo * permutation_coefficient,
-                                                                         kept_spatial_layer_coefficients_2d)
-
-                        overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots = \
-                            calibrate_from_change_matrix(coarse_change_matrix_4d,
-                                      lulc_baseline_array,
-                                      spatial_layers_3d,
-                                      current_spatial_layer_coefficients_2d,
-                                      spatial_layer_function_types_1d,
-                                      valid_mask_array,
-                                      p.change_class_labels,
-                                      observed_lulc_array,
-                                      hectares_per_grid_cell,
-                                      p.cur_dir,
-                                      p.calibration_reporting_level,
-                                      p.loss_function_sigma,
-                                      p.call_string)
-
-
-                        new_array = lulc_baseline_array - lulc_projected_array
-                        uniques = hb.enumerate_array_as_odict(new_array)
-                        total_change = sum([v for k, v in uniques.items() if k != 0])
-                        weighted_score_2 = total_change / (overall_similarity_score + 1)
-
-                        if weighted_score_2 > best_score:
-                            kept_spatial_layer_coefficients_2d = copy.deepcopy(current_spatial_layer_coefficients_2d)
-                            best_score = weighted_score_2
-                            hb.log('      SECOND PASS Found improvement in permutations by further scaling ' +
-                                   str(p.generation_parameter_notations[generation_id][k]['spatial_layer_label'])
-                                   + ' coefficient by ' + str(permutation_coefficient))
-
-
-            # After finding best parameters, need to run 1 last time at the end of the generation to save the right layer.
-            overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots = \
-                calibrate_from_change_matrix(coarse_change_matrix_4d,
-                          lulc_baseline_array,
-                          spatial_layers_3d,
-                          kept_spatial_layer_coefficients_2d,
-                          spatial_layer_function_types_1d,
-                          valid_mask_array,
-                          p.change_class_labels,
-                          observed_lulc_array,
-                          hectares_per_grid_cell,
-                          p.cur_dir,
-                          p.calibration_reporting_level,
-                          p.loss_function_sigma,
-                          p.call_string)
-
-
-            if p.write_calibration_generation_arrays:
-                p.lulc_projected_gen_path = os.path.join(p.cur_dir, 'lulc_projected_array_gen' + str(generation_id) + '.tif')
-                hb.save_array_as_geotiff(lulc_projected_array, p.lulc_projected_gen_path, p.lulc_baseline_path, ndv=-9999., data_type=1)
-
-                p.overall_similarity_plot_path = os.path.join(p.cur_dir, 'overall_similarity_plot_gen' + str(generation_id) + '.tif')
-                hb.save_array_as_geotiff(overall_similarity_plot, p.overall_similarity_plot_path, p.lulc_baseline_path, ndv=-9999., data_type=6)
-
-                for c, plot in enumerate(class_similarity_plots):
-                    class_similarity_plot_path = os.path.join(p.cur_dir, 'class_' + p.class_labels[c] + '_similarity_plot.tif')
-                    hb.save_array_as_geotiff(plot, class_similarity_plot_path, p.lulc_baseline_path, ndv=-9999., data_type=6)
-
-            # Update for best at end of generation
-            generation_best_parameters = copy.deepcopy(kept_spatial_layer_coefficients_2d)
-
-
-            output_df_2 = copy.deepcopy(spatial_regressors_df)
-            for c, class_name in enumerate(p.seals_class_names):
-                output_df_2[class_name] = generation_best_parameters[c, 0:]
-
-            output_df_2.to_csv(os.path.join(p.cur_dir, 'trained_coefficients_gen' + str(generation_id) + '.csv'), index=False)
+        generation_best_parameters, lulc_projected_array, output_df_2 = search_calibration_coefficients(
+            p, spatial_regressors_df, spatial_regressor_starting_coefficients, p.all_class_indices, evaluate)
 
         # Write final coefficients
         output_df_2.to_csv(final_coefficients_path, index=False)
@@ -1421,6 +1525,7 @@ def calibration_zones(passed_p=None):
         # Write final lulc
         p.lulc_projected_path = os.path.join(p.cur_dir, 'lulc_projected.tif')
         hb.save_array_as_geotiff(lulc_projected_array, p.lulc_projected_path, p.lulc_baseline_path, ndv=-9999., data_type=1)
+        seals_utils.write_calibration_provenance(p, final_coefficients_path, {'predictors': 'as listed in the starting coefficient table'})
 
     else:
         pass
@@ -2196,6 +2301,122 @@ def allocation_zones(p):
             p.iterator_replacements['cur_dir_parent_dir'] = [p.iterator_replacements['cur_dir_parent_dir'][0]]
 
 
+def load_projection_spatial_layers(p, spatial_regressors_df, n_r, n_c):
+    """Load the regressor layers of a coefficient table for one block exactly as projection allocation does.
+
+    Projection allocation and projection-matched calibration both call this, so the fitted and the projected layers are read
+    the same way: p.get_path over [intermediate, fine_processed_inputs, input, base_data], no-data filled by
+    load_static_regressor, and no normalisation (the change-matrix calibration normalises; this path does not).
+
+    Returns:
+        tuple: (spatial_layer_names, spatial_layer_function_types_1d, spatial_layers_3d)
+    """
+    spatial_layer_names = spatial_regressors_df['spatial_regressor_name'].dropna().values
+    spatial_layer_paths = spatial_regressors_df['data_location'].dropna().values
+    spatial_layer_types = spatial_regressors_df['type'].dropna().values
+
+    # QUIRCK, adjacency is really just additive with preprocessing.
+    spatial_layer_types_to_codes = {'multiplicative': 1,
+                                    'additive': 2,
+                                    }
+    spatial_layer_types_to_codes.update({'gaussian_' + str(sigma): 2 for sigma in p.gaussian_sigmas_to_test})
+
+    spatial_layer_function_types_1d = np.asarray([spatial_layer_types_to_codes[i] for i in spatial_layer_types], np.int64)
+
+    # Build the numpy array for spatial layers.
+    spatial_layers_3d = np.zeros((len(spatial_layer_paths), n_r, n_c)).astype(np.float64)
+
+    # Chose not to normalize anything.
+    normalize_inputs = False
+    for c, path in enumerate(spatial_layer_paths):
+        hb.debug('Loading spatial layer at path ' + path)
+        possible_dirs = [p.intermediate_dir, p.fine_processed_inputs_dir, p.input_dir, p.base_data_dir]
+        path = p.get_path(path, possible_dirs=possible_dirs)
+        current_bb = hb.get_bounding_box(path)
+
+        if current_bb == hb.global_bounding_box:
+            correct_fine_block_list = p.global_fine_blocks_list
+        else:
+            correct_fine_block_list = p.fine_blocks_list
+
+        if spatial_layer_types[c] == 'additive' or spatial_layer_types[c] == 'multiplicative':
+            # The file's declared no-data cells are filled so they cannot decide a rank (see load_static_regressor).
+            spatial_layers_3d[c] = seals_utils.load_static_regressor(path, correct_fine_block_list, spatial_layer_types[c], normalize_inputs)
+        # NOTE: Currently gaussian is not used as it is just considered additive
+        elif spatial_layer_types[c][0:8] == 'gaussian':
+            spatial_layers_3d[c] = hb.load_geotiff_chunk_by_cr_size(path, correct_fine_block_list)
+        else:
+            raise NameError('unspecified type')
+    return spatial_layer_names, spatial_layer_function_types_1d, spatial_layers_3d
+
+
+def select_coefficient_columns(p, spatial_regressors_df):
+    """The per-changing-class coefficient matrix (n_changing x n_regressors) of a table, columns selected by NAME.
+
+    Taking the last n columns positionally breaks whenever the table carries a trailing column after them: a combined
+    trained-coefficients file ends with calibration_block_index, so the matrix shifted by one class and the last class
+    received the block index, which float() parses via underscore separators ('129_88_1_1' -> 1298811.0) instead of
+    raising. Tables name these columns either '<label>' or 'class_<label>', so match either convention and keep the
+    positional form only as a fallback. Sets p.seals_class_names as before.
+    """
+    n_changing = len(p.changing_class_indices)
+    _cols = list(spatial_regressors_df.columns)
+    _plain = [str(l) for l in p.changing_class_labels]
+    _pref = ['class_' + str(l) for l in p.changing_class_labels]
+    if all(c in _cols for c in _pref):
+        p.seals_class_names = np.asarray(_pref)
+    elif all(c in _cols for c in _plain):
+        p.seals_class_names = np.asarray(_plain)
+    else:
+        # Neither naming convention matched, e.g. labels held as integer codes. The
+        # positional form is only safe when the class columns are last, so say so
+        # loudly rather than allocating on a silently shifted matrix.
+        p.seals_class_names = spatial_regressors_df.columns.values[-n_changing:]
+        hb.log('WARNING: could not match per-class coefficient columns by name for labels '
+               + str(list(p.changing_class_labels)) + '; falling back to the last '
+               + str(n_changing) + ' columns ' + str(list(p.seals_class_names))
+               + '. Verify these are the per-class columns: a trailing column such as '
+               + 'calibration_block_index shifts every class by one and does NOT raise, '
+               + "because float() parses '0_18_1_1' as 1811.0.")
+    # astype(np.float64) is not a guard here: numpy accepts PEP 515 underscore
+    # separators, so a mis-selected column of block keys converts silently
+    # ('106_84_1_1' -> 1068411.0) and the run completes on values that look like
+    # coefficients. pd.to_numeric raises, so a wrong column selection fails at load.
+    return spatial_regressors_df[p.seals_class_names].apply(pd.to_numeric).values.astype(np.float64).T
+
+
+def run_projection_allocator(p, coarse_change_3d, lulc_start_array, spatial_layers_3d, coefficients_2d, spatial_layer_function_types_1d,
+                             valid_mask_array, observed_lulc_array, hectares_per_grid_cell, output_dir, output_match_path, call_string):
+    """The one call to the projection allocator (Cython calibrate -> seals_allocation_gridded_input).
+
+    Projection allocation and projection-matched calibration both call this, with the same class ordering
+    (p.changing_class_indices), labels, allow_contracting, reporting level and loss sigma (p.loss_function_sigma, 7.0 in both).
+
+    Returns:
+        tuple: calibrate's seven outputs (score, projected map, similarity plot, class scores, class plots, change arrays,
+        change_happened).
+    """
+    changing_class_indices_array = np.asarray(p.changing_class_indices, dtype=np.int64)
+    allow_contracting = np.int64(p.allow_contracting)
+    # Strange choice, but the allocation function both calibrates AND RUNS the final projection using the calibration.
+    return calibrate(coarse_change_3d,
+                     lulc_start_array,
+                     spatial_layers_3d,
+                     coefficients_2d,
+                     spatial_layer_function_types_1d,
+                     valid_mask_array,
+                     changing_class_indices_array,
+                     p.changing_class_labels,
+                     observed_lulc_array,
+                     hectares_per_grid_cell,
+                     output_dir,
+                     p.cython_reporting_level,
+                     allow_contracting,
+                     p.loss_function_sigma,
+                     output_match_path=output_match_path,
+                     call_string=call_string)
+
+
 def allocation(passed_p=None):
     # Actually do the allocation
 
@@ -2429,19 +2650,6 @@ def allocation(passed_p=None):
 
 
 
-            spatial_layer_names = spatial_regressors_df['spatial_regressor_name'].dropna().values
-            spatial_layer_paths = spatial_regressors_df['data_location'].dropna().values
-            spatial_layer_types = spatial_regressors_df['type'].dropna().values
-
-
-
-            # QUIRCK, adjacency is really just additive with preprocessing.
-            spatial_layer_types_to_codes = {'multiplicative': 1,
-                                            'additive': 2,
-                                            }
-            spatial_layer_types_to_codes.update({'gaussian_' + str(sigma): 2 for sigma in p.gaussian_sigmas_to_test})
-
-            spatial_layer_function_types_1d = np.asarray([spatial_layer_types_to_codes[i] for i in spatial_layer_types], np.int64)
 
             # # CREATE GAUSSIANS for all variables tagged as that type. Note this is a large performance loss and I use precached global convolutions in all cases to date.
             # p.spatial_layer_chunk_paths = []
@@ -2488,64 +2696,8 @@ def allocation(passed_p=None):
             # IMPORTANT NOTE CAVEAT: Although the final allocation does properly start from the 2015 lulc, the underlying ranking is still based on the 2000 class binaries.
             # Figure out a way to make the spatial_layers_3d smartly update the "new state" variables in a way that is forward looking for year-by-year iteration
 
-            # Build the numpy array for spatial layers.
-            spatial_layers_3d = np.zeros((len(spatial_layer_paths), n_r, n_c)).astype(np.float64)
-
-            # Chose not to normalize anything.
-            normalize_inputs = False
-            # Add either the normalized or not normalized array to the spatial_layers_3d
-            for c, path in enumerate(spatial_layer_paths):
-                hb.debug('Loading spatial layer at path ' + path)
-
-                # path = hb.get_first_extant_path(path, [p.fine_processed_inputs_dir, p.input_dir, p.base_data_dir])
-                # if 'binary_esa_seals7_2015_urban' in path:
-                #     pass
-
-                # if 'soil_organic_content' in path:
-                #     pass
-
-                # PROBLEM Sometimes it NEEDS to look in fine_processed_inputs_dir, but other times it needs to download it no matter what. how deal with this?
-                # Am I possibly using get_path to deal with THREE types of data
-                # 1. Data that needs to be created
-                # 2. Data that needs t be put in base_data_dir
-                # I confused....
-                possible_dirs = [p.intermediate_dir, p.fine_processed_inputs_dir, p.input_dir, p.base_data_dir]
-                
-                
-                path = p.get_path(path, possible_dirs=possible_dirs)
-                current_bb = hb.get_bounding_box(path)
-
-                if current_bb == hb.global_bounding_box:
-                    correct_fine_block_list = p.global_fine_blocks_list
-                    correct_coarse_block_list = p.global_coarse_blocks_list
-                else:
-                    correct_fine_block_list = p.fine_blocks_list
-                    correct_coarse_block_list = p.coarse_blocks_list
-
-                add_randomness = 0 # DECIDED NOT TO DO THIS. Don't try it again. I'm warning you! Increment the following comment up 1 for each unsuccessful attempt at doing this: 3
-                if spatial_layer_types[c] == 'additive' or spatial_layer_types[c] == 'multiplicative':
-                    # The file's declared no-data cells are filled so they cannot decide a rank (see load_static_regressor).
-                    spatial_layers_3d[c] = seals_utils.load_static_regressor(path, correct_fine_block_list, spatial_layer_types[c], normalize_inputs)
-                    if add_randomness:
-                        spatial_layers_3d[c] = spatial_layers_3d[c] * (1 - (np.random.random(spatial_layers_3d[c].shape)/100))
-
-                # NOTE: Currently gaussian is not used as it is just considered additive
-                elif spatial_layer_types[c][0:8] == 'gaussian':
-                    # updated_path = os.path.join(p.cur_dir, 'class_' + spatial_layer_names[c].split('_')[1] + '_gaussian_' + spatial_layer_names[c].split('_')[3] + '_convolution.tif')
-
-                    if normalize_inputs is True:
-                        spatial_layers_3d[c] = hb.normalize_array(hb.load_geotiff_chunk_by_cr_size(path, correct_fine_block_list))
-                        # spatial_layers_3d[c] = hb.normalize_array(hb.as_array(updated_path))
-                    else:
-                        if add_randomness:
-                            a = hb.load_geotiff_chunk_by_cr_size(path, correct_fine_block_list)
-                            a = a * (1 - (np.random.random(a.shape)/100))
-                            spatial_layers_3d[c] = a
-                        else:
-                            spatial_layers_3d[c] = hb.load_geotiff_chunk_by_cr_size(path, correct_fine_block_list)
-
-                else:
-                    raise NameError('unspecified type')
+            # Shared with projection-matched calibration, so both fit and project on identically loaded layers.
+            spatial_layer_names, spatial_layer_function_types_1d, spatial_layers_3d = load_projection_spatial_layers(p, spatial_regressors_df, n_r, n_c)
 
             if p.base_data_dir in p.lulc_simplified_paths[p.key_base_year]:
                 observed_lulc_array = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.key_base_year], p.global_fine_blocks_list, output_path=None).astype(np.int64)
@@ -2597,29 +2749,7 @@ def allocation(passed_p=None):
             # float() parses via underscore separators ('129_88_1_1' -> 1298811.0) instead of
             # raising. Tables name these columns either '<label>' or 'class_<label>', so match
             # either convention and keep the positional form only as a fallback.
-            _cols = list(spatial_regressors_df.columns)
-            _plain = [str(l) for l in p.changing_class_labels]
-            _pref = ['class_' + str(l) for l in p.changing_class_labels]
-            if all(c in _cols for c in _pref):
-                p.seals_class_names = np.asarray(_pref)
-            elif all(c in _cols for c in _plain):
-                p.seals_class_names = np.asarray(_plain)
-            else:
-                # Neither naming convention matched, e.g. labels held as integer codes. The
-                # positional form is only safe when the class columns are last, so say so
-                # loudly rather than allocating on a silently shifted matrix.
-                p.seals_class_names = spatial_regressors_df.columns.values[-len(changing_class_indices_array):]
-                hb.log('WARNING: could not match per-class coefficient columns by name for labels '
-                       + str(list(p.changing_class_labels)) + '; falling back to the last '
-                       + str(len(changing_class_indices_array)) + ' columns ' + str(list(p.seals_class_names))
-                       + '. Verify these are the per-class columns: a trailing column such as '
-                       + 'calibration_block_index shifts every class by one and does NOT raise, '
-                       + "because float() parses '0_18_1_1' as 1811.0.")
-            # astype(np.float64) is not a guard here: numpy accepts PEP 515 underscore
-            # separators, so a mis-selected column of block keys converts silently
-            # ('106_84_1_1' -> 1068411.0) and the run completes on values that look like
-            # coefficients. pd.to_numeric raises, so a wrong column selection fails at load.
-            spatial_regressor_trained_coefficients = spatial_regressors_df[p.seals_class_names].apply(pd.to_numeric).values.astype(np.float64).T
+            spatial_regressor_trained_coefficients = select_coefficient_columns(p, spatial_regressors_df)
             generation_best_parameters = np.copy(spatial_regressor_trained_coefficients)
 
             p.call_string = ''
@@ -2649,26 +2779,10 @@ def allocation(passed_p=None):
             # if hb.path_exists(previous_change_year_path):
             #     previous_change_year_array = hb.as_array(previous_change_year_path)
 
-            allow_contracting = np.int64(p.allow_contracting)
-            # Strange choice, but the allocation function both calibrates AND RUNS the final projection using the calibration. If instead you want to
-            # Run on precalibrated parameters, you have to reload coarse_change_3d.
             overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots, output_change_arrays, change_happened = \
-                calibrate(projected_coarse_change_3d,
-                        lulc_baseline_array,
-                        spatial_layers_3d,
-                        generation_best_parameters,
-                        spatial_layer_function_types_1d,
-                        valid_mask_array,
-                        changing_class_indices_array,
-                        p.changing_class_labels,
-                        observed_lulc_array,
-                        hectares_per_grid_cell,
-                        p.cur_dir,
-                        p.cython_reporting_level,
-                        allow_contracting,
-                        p.loss_function_sigma,
-                        output_match_path=tile_match_path,
-                        call_string=p.call_string)
+                run_projection_allocator(p, projected_coarse_change_3d, lulc_baseline_array, spatial_layers_3d, generation_best_parameters,
+                                         spatial_layer_function_types_1d, valid_mask_array, observed_lulc_array, hectares_per_grid_cell,
+                                         p.cur_dir, tile_match_path, p.call_string)
 
             # LEARNING POINT: GDAL silently fails to write if you have a file path too long. This happened below. Fix by enabling long-filepaths in OS.
 
