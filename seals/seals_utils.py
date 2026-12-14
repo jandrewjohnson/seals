@@ -22,7 +22,6 @@ import pandas as pd
 import scipy
 import scipy.ndimage
 import scipy.stats as st
-from google.cloud import storage
 from matplotlib import pyplot as plt
 from mpl_toolkits.axes_grid1.axes_divider import make_axes_locatable
 from osgeo import gdal
@@ -775,44 +774,6 @@ def set_derived_attributes(p):
 
     p.processing_resolution_arcseconds = p.processing_resolution * 3600.0 # MUST BE FLOAT
 
-def download_google_cloud_blob(bucket_name, source_blob_name, credentials_path, destination_file_name, chunk_size=262144*5,):
-
-    print("""DEPRECATED FOR HB VERSION. Downloads a blob from the bucket.""")
-
-    # raise
-    require_database = True
-    if hb.path_exists(credentials_path) and require_database:
-        client = storage.Client.from_service_account_json(credentials_path)
-    else:
-        raise NameError('Unable to find database license. Your code currently is stating it should be found at ' + str(credentials_path) + ' relative to where the run script was launched. If you would like to generate your own database, disable this check (set require_database to False). Otherwise, feel free to reach out to the developer of SEALS to acquire the license key. It is only limited because the data are huge and expensive to host (600+ Gigabytes).')
-
-    try:
-        bucket = client.get_bucket(bucket_name)
-    except Exception as e:
-        L.critical('Unable to get bucket ' + str(bucket_name) + ' with exception ' + str(e))
-
-    try:
-        blob = bucket.get_blob(source_blob_name) # LEARNING POINT, difference between bucket.blob and bucket.get_blob is the latter sets extra attributes like blob.size.
-    except Exception as e:
-        L.critical('Unable to get blob ' + str(source_blob_name) + ' with exception ' + str(e))
-
-    if blob is None:
-        L.critical('Unable to get blob ' + str(source_blob_name) + ' from ' + source_blob_name + ' in ' + bucket_name + '.')
-
-
-    L.info('Starting to download to ' + destination_file_name + ' from ' + source_blob_name + ' in ' + bucket_name + '. The size of the object is ' + str(blob.size))
-
-    current_dir = os.path.split(destination_file_name)[0]
-    hb.create_directories(current_dir)
-
-
-    try:
-        blob.download_to_filename(destination_file_name)
-    except Exception as e:
-        L.critical('Blob download_to_file failed for ' + str(destination_file_name) + ' with exception ' + str(e))
-
-
-
 def generate_scenarios_csv_and_put_in_input_dir(p):
     # In the event that the scenarios csv was not set, this currently wouldn't yet be a scenarios_df
     # Yet, I still want to be able to iterate over it. So thus, I need to GENERATE the scenarios_df from the project_flow
@@ -955,8 +916,8 @@ def set_attributes_to_default(p):
 
     # Path to the coarse land-use change data. SEALS supports 2 types: a netcdf directory of geotiffs following
     # the documented structure.
-    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-MESSAGE-ssp245-2-1-f_gn_2015-2100.nc"
-    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-IMAGE-ssp126-2-1-f_gn_2015-2100.nc'
+    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc"
+    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4mips_landstate_scenariomip_uofmd-image-ssp126-2-1-f_gn_2015-2100.nc'
 
     # Label of the LULC data being reclassified into the simplified form.
     p.lulc_src_label = 'esa'
@@ -1069,8 +1030,8 @@ def set_attributes_to_dynamic_default(p):
 
     # Path to the coarse land-use change data. SEALS supports 2 types: a netcdf directory of geotiffs following
     # the documented structure.
-    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-MESSAGE-ssp245-2-1-f_gn_2015-2100.nc"
-    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-IMAGE-ssp126-2-1-f_gn_2015-2100.nc'
+    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc"
+    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4mips_landstate_scenariomip_uofmd-image-ssp126-2-1-f_gn_2015-2100.nc'
 
     # Label of the LULC data being reclassified into the simplified form.
     p.lulc_src_label = 'esa'
@@ -1182,8 +1143,8 @@ def set_attributes_to_dynamic_default_with_different_inputs(p):
 
     # Path to the coarse land-use change data. SEALS supports 2 types: a netcdf directory of geotiffs following
     # the documented structure.
-    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-MESSAGE-ssp245-2-1-f_gn_2015-2100.nc"
-    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-IMAGE-ssp126-2-1-f_gn_2015-2100.nc'
+    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc"
+    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4mips_landstate_scenariomip_uofmd-image-ssp126-2-1-f_gn_2015-2100.nc'
 
     # Label of the LULC data being reclassified into the simplified form.
     p.lulc_src_label = 'esa'
@@ -1296,8 +1257,8 @@ def set_attributes_to_dynamic_many_year_default(p):
 
     # Path to the coarse land-use change data. SEALS supports 2 types: a netcdf directory of geotiffs following
     # the documented structure.
-    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-MESSAGE-ssp245-2-1-f_gn_2015-2100.nc"
-    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4MIPs_landState_ScenarioMIP_UofMD-IMAGE-ssp126-2-1-f_gn_2015-2100.nc'
+    p.coarse_projections_input_path = "luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc"
+    # p.coarse_projections_input_path = 'luh2/raw_data/rcp26_ssp1/multiple-states_input4mips_landstate_scenariomip_uofmd-image-ssp126-2-1-f_gn_2015-2100.nc'
 
     # Label of the LULC data being reclassified into the simplified form.
     p.lulc_src_label = 'esa'
@@ -3632,3 +3593,71 @@ def allocate_net_change_for_tile(coarse_change_3d, lulc, layers_3d, coefficients
     changed = projected != lulc
     placed = np.stack([(changed & (projected == i)).astype(np.int64) for i in class_ids])
     return projected, placed, changed.astype(np.int64)
+
+def regressor_ndv_mask(array, ndv):
+    """Where a static regressor holds its declared no-data value.
+
+    Args:
+        array (numpy.ndarray): the regressor values as read from the file.
+        ndv (float or None): the file's declared no-data value, from hb.get_ndv_from_path.
+
+    Returns:
+        numpy.ndarray: boolean, True at no-data cells. All False when the file declares no no-data value.
+    """
+    if ndv is None:
+        return np.zeros(array.shape, dtype=bool)
+    if np.isnan(ndv):
+        return np.isnan(array)
+    return array == ndv
+
+def fill_regressor_ndv(array, invalid, layer_type):
+    """Give a static regressor's no-data cells a value that does not decide their rank.
+
+    An additive layer's no-data cells take the median of the block's valid cells, so the cell is ranked by the other
+    regressors as if this one were typical there. A multiplicative layer's no-data cells take 0, which makes its factor
+    1 - (1 - coefficient) * 0 = 1, so the layer neither favours nor forbids the cell. If the whole block is no-data, an
+    additive layer also takes 0 and adds nothing.
+
+    Args:
+        array (numpy.ndarray): the regressor values, raw or normalized.
+        invalid (numpy.ndarray): boolean, True at no-data cells (see regressor_ndv_mask).
+        layer_type (str): 'additive' or 'multiplicative'.
+
+    Returns:
+        numpy.ndarray: float64 copy of array with no-data cells filled, or array itself if it has no no-data cell.
+    """
+    if not invalid.any():
+        return array
+    filled = array.astype(np.float64)
+    if layer_type == 'multiplicative' or invalid.all():
+        filled[invalid] = 0.0
+    else:
+        filled[invalid] = np.median(filled[~invalid])
+    return filled
+
+def load_static_regressor(path, block_list, layer_type, normalize):
+    """Read one additive or multiplicative regressor block so that its no-data cells cannot decide a rank.
+
+    The no-data value is the one the file declares. With normalize, the valid cells are normalized among themselves
+    (hb.normalize_array subtracts the minimum, so a no-data value left in would squeeze every valid cell into a range
+    near 1e-9). A block with no no-data cell is read exactly as before.
+
+    Args:
+        path (str): the regressor raster.
+        block_list (list): [col, row, n_cols, n_rows] for hb.load_geotiff_chunk_by_cr_size.
+        layer_type (str): 'additive' or 'multiplicative'.
+        normalize (bool): log-normalize to [0, 1] as calibration does.
+
+    Returns:
+        numpy.ndarray: the block, ready for spatial_layers_3d.
+    """
+    array = hb.load_geotiff_chunk_by_cr_size(path, block_list)
+    invalid = regressor_ndv_mask(array, hb.get_ndv_from_path(path))
+    if not invalid.any():
+        return np.nan_to_num(hb.normalize_array(array), nan=0.0) if normalize else array
+    if normalize:
+        normalized = np.zeros(array.shape, dtype=np.float64)
+        if not invalid.all():
+            normalized[~invalid] = np.nan_to_num(hb.normalize_array(array[~invalid]), nan=0.0)
+        array = normalized
+    return fill_regressor_ndv(array, invalid, layer_type)
