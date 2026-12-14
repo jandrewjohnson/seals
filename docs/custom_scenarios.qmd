@@ -95,8 +95,9 @@ allocator calibration uses.
   some pixels may not become some classes. The donor-to-receiver split is
   moved as little as needed to match the pixels each pair can actually
   supply, so the most pixels can be placed. Class totals do not change. This
-  respects which pixels may become which class. It does not make the map more
-  accurate.
+  respects which pixels may become which class. It is not designed to make
+  the map more accurate, and the synthetic tests show no gain in accuracy.
+  That is not evidence either way for real data.
 - **Joint rounding** (`_joint_rounding`): the donor-by-receiver counts are
   rounded to whole pixels together, so each donor's pixel total and each
   receiver's pixel total are kept, and every pair gets the floor or the
