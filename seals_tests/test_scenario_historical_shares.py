@@ -1,6 +1,6 @@
 """The historical-share options from a scenarios CSV to the allocated maps, with their aliases, history files and allocation provenance.
 
-The chain is the real one: seals_initialize_project.initialize_scenarios, seals_initialize_project.initialize_project (which checks every row, its history file and
+The chain is the real one: hb.initialize_scenarios, seals_initialize_project.initialize_project (which checks every row, its history file and
 its correspondences), the real seals_main.allocations iterator, regional_demand_feasibility, allocation_zones with allocation, and
 regional_transitions. Only set_derived_attributes is replaced, because it needs real base maps; the row check derives classes from the
 fixture's own correspondence files with the code set_derived_attributes runs. All data are tiny synthetic rasters and CSVs under tmp_path.
@@ -11,6 +11,7 @@ forest, history B the reverse.
 """
 import json
 import os
+import shutil
 
 import numpy as np
 import pandas as pd
@@ -69,7 +70,7 @@ def scenario_row(counterfactual, paths, **options):
            'calibration_parameters_source': paths['refusal_coefficients'] if counterfactual.startswith('refused') else paths['coefficients'],
            'base_year_lulc_path': paths['lulc'], 'regional_projections_input_path': '' if counterfactual == 'baseline' else paths['demand'],
            'lulc_correspondence_path': paths['lulc_correspondence'], 'coarse_correspondence_path': paths['coarse_correspondence'],
-           'allocation_method': '', 'net_change_from_to_rule': '', 'historical_transitions_path': '', 'historical_proportional_smoothing': ''}
+           'allocation_method': '', 'net_change_from_to_rule': '', 'historical_transitions_source': '', 'historical_proportional_smoothing': ''}
     row.update(options)
     return row
 
@@ -98,10 +99,10 @@ def prepare(root):
     paths['history_b'] = write_history(os.path.join(root, 'in', 'histories', 'history_b.csv'), HISTORY_B, window=(2005, 2017), source='fixture_b')
     return paths
 
-def write_budgets(paths, counterfactual, budgets):
+def write_budgets(paths, counterfactual, budgets, start_year=BASE_YEAR):
     directory = os.path.join(paths['regional_change_dir'], *LABELS_4, counterfactual, str(YEAR))
     for label, array in budgets.items():
-        name = '%s_%d_%d_ha_diff_%s_%s_%s_%s.tif' % ((label, YEAR, BASE_YEAR) + LABELS_4 + (counterfactual,))
+        name = '%s_%d_%d_ha_diff_%s_%s_%s_%s.tif' % ((label, YEAR, start_year) + LABELS_4 + (counterfactual,))
         write_raster(os.path.join(directory, name), array.astype(np.float64), 1.0, -9999.0, gdal.GDT_Float64)
 
 def initialize(root, paths, rows, monkeypatch, project='project'):
@@ -109,21 +110,23 @@ def initialize(root, paths, rows, monkeypatch, project='project'):
     pd.DataFrame(rows).to_csv(csv_path, index=False)
     monkeypatch.setattr(seals_utils, 'set_derived_attributes', lambda p: None)
     p = hb.ProjectFlow(project_dir=os.path.join(root, project))
-    seals_initialize_project.initialize_scenarios(p, csv_path)
+    hb.initialize_scenarios(p, csv_path)
     seals_initialize_project.initialize_project(p)
     return p
 
-def run(root, paths, scenarios, monkeypatch, project='project', reverse=False):
-    """scenarios: {counterfactual: (budgets, options)}. Runs the real chain for one year and returns p."""
-    for counterfactual, (budgets, _) in scenarios.items():
-        write_budgets(paths, counterfactual, budgets)
+def run(root, paths, scenarios, monkeypatch, project='project', reverse=False, baseline=None):
+    """scenarios: {counterfactual: (budgets, options)}. Runs the real chain for one year and returns p. baseline: overrides for the baseline
+    row. A projection row's own key_base_year option is the year its first interval starts from."""
+    for counterfactual, (budgets, options) in scenarios.items():
+        write_budgets(paths, counterfactual, budgets, int(options.get('key_base_year', BASE_YEAR)))
     names = list(scenarios)[::-1] if reverse else list(scenarios)
-    rows = [scenario_row(c, paths, **scenarios[c][1]) for c in names] + [scenario_row('baseline', paths)]
+    rows = [scenario_row(c, paths, **scenarios[c][1]) for c in names] + [scenario_row('baseline', paths, **(baseline or {}))]
     p = initialize(root, paths, rows, monkeypatch, project)
     p.gaussian_sigmas_to_test = []
     p.output_writing_level = 1
     p.lulc_ndv = NDV
-    p.lulc_simplified_paths = p.aoi_lulc_simplified_paths = {BASE_YEAR: paths['lulc']}
+    start_years = {int(options.get('key_base_year', BASE_YEAR)) for _, options in scenarios.values()} | {BASE_YEAR}
+    p.lulc_simplified_paths = p.aoi_lulc_simplified_paths = {year: paths['lulc'] for year in start_years}
     p.aoi_ha_per_cell_fine_path, p.aoi_ha_per_cell_coarse_path = paths['ha'], paths['ha_coarse']
     p.ha_per_cell_coarse_path = paths['ha_coarse']
     p.fine_processed_inputs_dir = paths['fine_processed_inputs_dir']
@@ -166,15 +169,15 @@ def moved(root, counterfactual, project='project'):
     return pairs
 
 def history_options(path, **extra):
-    return dict(allocation_method='net_change', net_change_from_to_rule='historical_controlled', historical_transitions_path=path, **extra)
+    return dict(allocation_method='net_change', net_change_from_to_rule='historical_joint_rounding', historical_transitions_source=path, **extra)
 
 SCENARIOS = {
     'gridded': (lambda paths: (swap_budgets(), dict(allocation_method='gridded'))),
-    'group': (lambda paths: (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_repaired'))),
-    'controlled': (lambda paths: (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_controlled'))),
+    'group': (lambda paths: (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_capacity'))),
+    'controlled': (lambda paths: (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_joint_rounding'))),
     'hista': (lambda paths: (swap_budgets(), history_options(paths['history_a']))),
     'histb': (lambda paths: (swap_budgets(), history_options(paths['history_b'], historical_proportional_smoothing='0.05'))),
-    'refused': (lambda paths: (refused_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_controlled'))),
+    'refused': (lambda paths: (refused_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_joint_rounding'))),
 }
 
 def all_scenarios(paths):
@@ -195,10 +198,10 @@ def test_every_rule_reaches_its_own_maps_through_the_real_chain(tmp_path, monkey
         assert report['met'].all(), name
     assert not hb.path_exists(tile_path(root, 'gridded', 'net_change_allocation_report.csv'))
     assert provenance(root, 'gridded') == {'allocation_method': 'gridded'}
-    assert provenance(root, 'controlled') == {'allocation_method': 'net_change', 'net_change_from_to_rule': 'proportional_controlled',
+    assert provenance(root, 'controlled') == {'allocation_method': 'net_change', 'net_change_from_to_rule': 'proportional_joint_rounding',
                                              'whole_pixel_rounding_experimental': False}
     sha_a = seals_utils.read_historical_transitions(paths['history_a'], IDS, LABELS, BASE_YEAR)[1]['sha256']
-    assert provenance(root, 'hista') == {'allocation_method': 'net_change', 'net_change_from_to_rule': 'historical_controlled',
+    assert provenance(root, 'hista') == {'allocation_method': 'net_change', 'net_change_from_to_rule': 'historical_joint_rounding',
                                         'whole_pixel_rounding_experimental': False, 'historical_proportional_smoothing': 0.05,
                                         'historical_transitions_sha256': sha_a, 'window_start_year': 2000, 'window_end_year': 2015,
                                         'source_label': 'fixture_esa_2000_2015'}
@@ -210,7 +213,7 @@ def test_every_rule_reaches_its_own_maps_through_the_real_chain(tmp_path, monkey
     assert np.array_equal(tile(root, 'refused'), hb.as_array(paths['lulc']))
 
 def test_smoothing_of_one_gives_the_controlled_proportional_map(tmp_path, monkeypatch):
-    """historical_proportional_smoothing is the weight of the proportional shares: 1 gives proportional_controlled exactly."""
+    """historical_proportional_smoothing is the weight of the proportional shares: 1 gives proportional_joint_rounding exactly."""
     root = str(tmp_path)
     paths = prepare(root)
     run(root, paths, {'controlled': SCENARIOS['controlled'](paths),
@@ -220,7 +223,7 @@ def test_smoothing_of_one_gives_the_controlled_proportional_map(tmp_path, monkey
 def test_aliases_give_the_same_maps_and_provenance_as_canonical_names(tmp_path, monkeypatch):
     root = str(tmp_path)
     paths = prepare(root)
-    canonical = {'group': (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_repaired')),
+    canonical = {'group': (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_capacity')),
                  'prop': (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional')),
                  'hist': (swap_budgets(), history_options(paths['history_a']))}
     aliased = {'group': (swap_budgets(), dict(allocation_method='donor_to_recipient', net_change_from_to_rule='proportional_group_adjusted')),
@@ -235,10 +238,25 @@ def test_aliases_give_the_same_maps_and_provenance_as_canonical_names(tmp_path, 
 def test_a_rerun_with_only_an_alias_changed_reuses_the_maps(tmp_path, monkeypatch):
     root = str(tmp_path)
     paths = prepare(root)
-    run(root, paths, {'group': (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_repaired'))}, monkeypatch)
+    run(root, paths, {'group': (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_capacity'))}, monkeypatch)
     before = os.path.getmtime(tile_path(root, 'group'))
     run(root, paths, {'group': (swap_budgets(), dict(allocation_method='donor_to_recipient', net_change_from_to_rule='proportional_group_adjusted'))},
         monkeypatch)
+    assert os.path.getmtime(tile_path(root, 'group')) == before
+
+def test_maps_recorded_under_an_older_rule_name_are_reused(tmp_path, monkeypatch):
+    """A provenance file written before the rules were renamed records proportional_repaired. It is the same rule, so the maps are kept."""
+    root = str(tmp_path)
+    paths = prepare(root)
+    run(root, paths, {'group': (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_capacity'))}, monkeypatch)
+    record_path = os.path.join(year_dir(root, 'group'), seals_utils.ALLOCATION_PROVENANCE_FILE_NAME)
+    with open(record_path, encoding='utf-8') as f:
+        record = json.load(f)
+    record['settings']['net_change_from_to_rule'] = 'proportional_repaired'
+    with open(record_path, 'w', encoding='utf-8') as f:
+        json.dump(record, f)
+    before = os.path.getmtime(tile_path(root, 'group'))
+    run(root, paths, {'group': (swap_budgets(), dict(allocation_method='net_change', net_change_from_to_rule='proportional_capacity'))}, monkeypatch)
     assert os.path.getmtime(tile_path(root, 'group')) == before
 
 @pytest.mark.parametrize('change', ['rule', 'history_content', 'smoothing', 'method'])
@@ -248,7 +266,7 @@ def test_a_rerun_with_other_settings_refuses_the_existing_maps(tmp_path, monkeyp
     run(root, paths, {'hist': (swap_budgets(), history_options(paths['history_a']))}, monkeypatch)
     options = history_options(paths['history_a'])
     if change == 'rule':
-        options = dict(allocation_method='net_change', net_change_from_to_rule='proportional_controlled')
+        options = dict(allocation_method='net_change', net_change_from_to_rule='proportional_joint_rounding')
     elif change == 'history_content':
         write_history(paths['history_a'], {**HISTORY_A, ('forest', 'cropland'): 51.0})
     elif change == 'smoothing':
@@ -287,9 +305,12 @@ def test_a_stitched_map_with_other_settings_is_refused_before_it_is_reused(tmp_p
     q.run_this = 1
     with pytest.raises(NameError, match='not reused'):
         seals_main.stitched_lulc_simplified_scenarios(q)
-    q.seals_years = [YEAR]
     q.cur_dir = os.path.join(root, 'project', 'intermediate')
     os.makedirs(os.path.join(q.cur_dir, 'stitched_lulc_simplified_scenarios'), exist_ok=True)
+    assert not hasattr(q, 'seals_years')          # a CSV without seals_years: the task uses years
+    with pytest.raises(NameError, match='not reused'):
+        seals_tasks.seals(q)
+    q.seals_years = [YEAR]
     with pytest.raises(NameError, match='not reused'):
         seals_tasks.seals(q)
 
@@ -297,7 +318,7 @@ def test_two_rows_writing_one_directory_with_different_settings_are_refused(tmp_
     root = str(tmp_path)
     paths = prepare(root)
     rows = [scenario_row('cf', paths, allocation_method='net_change', net_change_from_to_rule='proportional'),
-            dict(scenario_row('cf', paths, allocation_method='net_change', net_change_from_to_rule='proportional_controlled'), years='2030'),
+            dict(scenario_row('cf', paths, allocation_method='net_change', net_change_from_to_rule='proportional_joint_rounding'), years='2030'),
             scenario_row('baseline', paths)]
     with pytest.raises(NameError, match='write the same scenario directory'):
         initialize(root, paths, rows, monkeypatch)
@@ -311,15 +332,15 @@ def test_two_rows_writing_one_directory_with_aliases_of_one_setting_are_accepted
     initialize(root, paths, rows, monkeypatch)
 
 @pytest.mark.parametrize('options, message', [
-    (dict(allocation_method='net_change', net_change_from_to_rule='historical_controlled'), 'needs historical_transitions_path'),
-    (dict(allocation_method='net_change', net_change_from_to_rule='proportional_controlled', historical_transitions_path='HISTORY'), 'used only by'),
-    (dict(allocation_method='gridded', historical_transitions_path='HISTORY'), 'used only by'),
+    (dict(allocation_method='net_change', net_change_from_to_rule='historical_joint_rounding'), 'needs historical_transitions_source'),
+    (dict(allocation_method='net_change', net_change_from_to_rule='proportional_joint_rounding', historical_transitions_source='HISTORY'), 'used only by'),
+    (dict(allocation_method='gridded', historical_transitions_source='HISTORY'), 'used only by'),
     (dict(allocation_method='net_change', net_change_from_to_rule='proportional', historical_proportional_smoothing='0.5'), 'used only by'),
-    (dict(allocation_method='net_change', net_change_from_to_rule='historical_controlled', historical_transitions_path='HISTORY',
+    (dict(allocation_method='net_change', net_change_from_to_rule='historical_joint_rounding', historical_transitions_source='HISTORY',
           historical_proportional_smoothing='1.5'), r'must be in \[0, 1\]'),
-    (dict(allocation_method='net_change', net_change_from_to_rule='historical_controlled', historical_transitions_path='HISTORY',
+    (dict(allocation_method='net_change', net_change_from_to_rule='historical_joint_rounding', historical_transitions_source='HISTORY',
           historical_proportional_smoothing='lots'), 'must be a number'),
-    (dict(allocation_method='net_change', net_change_from_to_rule='historical_controlled', historical_transitions_path='histories/missing.csv'),
+    (dict(allocation_method='net_change', net_change_from_to_rule='historical_joint_rounding', historical_transitions_source='histories/missing.csv'),
      'does not download'),
     (dict(allocation_method='net_change', net_change_from_to_rule='historical_group'), 'must be one of'),
     (dict(allocation_method='gain_only'), 'must be one of'),
@@ -341,8 +362,9 @@ def test_a_relative_history_path_is_found_in_the_project_input_without_download(
     p = initialize(root, paths, rows, monkeypatch)
     assert seals_utils.local_input_path(p, 'histories/h.csv') == os.path.normpath(os.path.join(project_input, 'h.csv'))
 
-def test_a_missing_history_path_in_row_0_is_refused_before_get_path_sees_it(tmp_path, monkeypatch):
-    """The projection row comes first, so hb.initialize_scenarios would hydrate its history path with p.get_path: the SEALS loader stops first."""
+def test_a_missing_history_source_in_row_0_is_never_given_to_get_path(tmp_path, monkeypatch):
+    """hb.initialize_scenarios hydrates row 0 and resolves only *_path columns with p.get_path. historical_transitions_source is not one, so a
+    missing history file in the first row is refused by the local check and never looked for anywhere else."""
     root = str(tmp_path)
     paths = prepare(root)
     asked = []
@@ -356,28 +378,17 @@ def test_a_missing_history_path_in_row_0_is_refused_before_get_path_sees_it(tmp_
         initialize(root, paths, rows, monkeypatch)
     assert not any('missing.csv' in path for path in asked)
 
-def test_a_csv_with_a_history_path_loaded_by_hb_initialize_scenarios_is_refused(tmp_path, monkeypatch):
-    """A run file that bypasses the SEALS loader cannot use a history file: initialize_project names the loader to use."""
+def test_the_unreleased_historical_transitions_path_column_is_refused_with_its_new_name(tmp_path, monkeypatch):
     root = str(tmp_path)
     paths = prepare(root)
-    csv_path = os.path.join(root, 'in', 'project_scenarios.csv')
-    pd.DataFrame([scenario_row('baseline', paths), scenario_row('cf', paths, **history_options(paths['history_a']))]).to_csv(csv_path, index=False)
-    monkeypatch.setattr(seals_utils, 'set_derived_attributes', lambda p: None)
-    p = hb.ProjectFlow(project_dir=os.path.join(root, 'project'))
-    hb.initialize_scenarios(p, csv_path)
-    with pytest.raises(NameError, match='seals_initialize_project.initialize_scenarios'):
-        seals_initialize_project.initialize_project(p)
-
-def test_a_csv_without_history_paths_still_loads_with_hb_initialize_scenarios(tmp_path, monkeypatch):
-    root = str(tmp_path)
-    paths = prepare(root)
-    csv_path = os.path.join(root, 'in', 'project_scenarios.csv')
-    rows = [scenario_row('baseline', paths), scenario_row('cf', paths, allocation_method='net_change', net_change_from_to_rule='proportional_controlled')]
-    pd.DataFrame(rows).to_csv(csv_path, index=False)
-    monkeypatch.setattr(seals_utils, 'set_derived_attributes', lambda p: None)
-    p = hb.ProjectFlow(project_dir=os.path.join(root, 'project'))
-    hb.initialize_scenarios(p, csv_path)
-    seals_initialize_project.initialize_project(p)
+    options = history_options(paths['history_a'])
+    options['historical_transitions_path'] = options.pop('historical_transitions_source')
+    rows = [scenario_row('cf', paths, **options), scenario_row('baseline', paths)]
+    for row in rows:
+        row.pop('historical_transitions_source', None)
+    rows[1]['historical_transitions_path'] = ''
+    with pytest.raises(NameError, match='historical_transitions_source'):
+        initialize(root, paths, rows, monkeypatch)
 
 @pytest.mark.parametrize('edit, message', [
     (lambda df: df.assign(src_id=df['src_id'].replace(3, 6)), 'not one of this run'),
@@ -412,16 +423,45 @@ def test_the_window_is_checked_against_the_baseline_row_not_the_projection_row(t
     with pytest.raises(NameError, match='start < end <= 2015'):
         initialize(root, paths, rows, monkeypatch)
 
-def test_a_row_is_checked_against_its_own_correspondences(tmp_path, monkeypatch):
-    """Two rows with different coarse correspondences: the history must fit each row's own changing classes."""
+def test_rows_with_another_class_scheme_are_refused_before_anything_runs(tmp_path, monkeypatch):
+    """Every task runs with row 1's changing classes, so a row whose correspondences give other classes stops initialize_project, whatever its
+    allocator. Nothing is allocated."""
     root = str(tmp_path)
     paths = prepare(root)
     four = os.path.join(root, 'in', 'correspondences', 'coarse_four.csv')
     pd.read_csv(paths['coarse_correspondence']).iloc[:4].to_csv(four, index=False)       # othernat no longer changes
-    rows = [scenario_row('cf', paths, **history_options(paths['history_a'])),
-            dict(scenario_row('cf4', paths, **history_options(paths['history_a'])), coarse_correspondence_path=four), scenario_row('baseline', paths)]
-    with pytest.raises(NameError, match=r'src_id 5 in scenarios row 2'):
-        initialize(root, paths, rows, monkeypatch)
+    scenarios = {'cf': (swap_budgets(), dict(allocation_method='gridded')),
+                 'cf4': (swap_budgets(), dict(allocation_method='gridded', coarse_correspondence_path=four))}
+    with pytest.raises(NameError, match=r'row 2 .*share one class scheme'):
+        run(root, paths, scenarios, monkeypatch)
+    assert not os.path.isdir(os.path.join(root, 'project', 'intermediate', 'allocations'))
+
+def test_rows_with_other_files_giving_the_same_classes_run(tmp_path, monkeypatch):
+    root = str(tmp_path)
+    paths = prepare(root)
+    copy = os.path.join(root, 'in', 'correspondences', 'coarse_copy.csv')
+    pd.read_csv(paths['coarse_correspondence']).to_csv(copy, index=False)
+    run(root, paths, {'cf': (swap_budgets(), history_options(paths['history_a'])),
+                      'cfcopy': (swap_budgets(), history_options(paths['history_a'], coarse_correspondence_path=copy))}, monkeypatch)
+    assert np.array_equal(tile(root, 'cf'), tile(root, 'cfcopy'))
+
+def test_allocation_checks_the_history_against_the_referenced_baseline_year(tmp_path, monkeypatch):
+    """The projection row starts from 2015 and its baseline row is observed in 2017. A window ending in 2017 is valid for that baseline, and
+    allocation reads it against 2017, the year initialize_project checked, not the row's own key_base_year."""
+    root = str(tmp_path)
+    paths = prepare(root)
+    write_history(paths['history_b'], HISTORY_B, window=(2005, 2017), source='fixture_b')
+    # The fixture's 2017 predictor layers stand for the 2015 ones the projection row starts from.
+    for directory, _, file_names in list(os.walk(paths['fine_processed_inputs_dir'])):
+        for file_name in file_names:
+            source = os.path.join(directory, file_name)
+            target = source.replace(str(BASE_YEAR), '2015')
+            if target != source and not os.path.exists(target):
+                os.makedirs(os.path.dirname(target), exist_ok=True)
+                shutil.copyfile(source, target)
+    run(root, paths, {'cf': (swap_budgets(), history_options(paths['history_b'], key_base_year=2015))}, monkeypatch)
+    assert provenance(root, 'cf')['window_end_year'] == 2017
+    assert moved(root, 'cf') == {('grassland', 'forest'): 2, ('othernat', 'cropland'): 2}
 
 def test_the_row_check_derives_the_classes_set_derived_attributes_would(tmp_path):
     paths = prepare(str(tmp_path))
@@ -437,14 +477,14 @@ def test_a_missing_donor_in_the_history_is_allowed_and_listed(tmp_path):
     assert matrix[LABELS.index('grassland'), LABELS.index('cropland')] == 900.0 and np.trace(matrix) == 0
 
 @pytest.mark.parametrize('values, expected', [
-    ({}, dict(allocation_method='gridded', net_change_from_to_rule=None, historical_transitions_path=None, historical_proportional_smoothing=None)),
+    ({}, dict(allocation_method='gridded', net_change_from_to_rule=None, historical_transitions_source=None, historical_proportional_smoothing=None)),
     ({'allocation_method': 'donor_to_recipient', 'net_change_from_to_rule': 'proportional_group_adjusted'},
-     dict(allocation_method='net_change', net_change_from_to_rule='proportional_repaired')),
+     dict(allocation_method='net_change', net_change_from_to_rule='proportional_capacity')),
     ({'allocation_method': 'net_change', 'net_change_from_to_rule': 'controlled_proportional_repaired'},
-     dict(net_change_from_to_rule='proportional_controlled')),
-    ({'allocation_method': 'net_change', 'net_change_from_to_rule': 'historical_repaired', 'historical_transitions_path': 'h.csv'},
-     dict(net_change_from_to_rule='historical_controlled', historical_proportional_smoothing=0.05)),
-    ({'allocation_method': 'net_change', 'net_change_from_to_rule': 'historical_controlled', 'historical_transitions_path': 'h.csv',
+     dict(net_change_from_to_rule='proportional_joint_rounding')),
+    ({'allocation_method': 'net_change', 'net_change_from_to_rule': 'historical_repaired', 'historical_transitions_source': 'h.csv'},
+     dict(net_change_from_to_rule='historical_joint_rounding', historical_proportional_smoothing=0.05)),
+    ({'allocation_method': 'net_change', 'net_change_from_to_rule': 'historical_joint_rounding', 'historical_transitions_source': 'h.csv',
       'historical_proportional_smoothing': '0'}, dict(historical_proportional_smoothing=0.0)),
 ])
 def test_options_resolve_to_canonical_values(values, expected):
@@ -454,8 +494,8 @@ def test_options_resolve_to_canonical_values(values, expected):
 
 def test_a_boolean_smoothing_weight_is_refused():
     with pytest.raises(NameError, match='must be a number'):
-        seals_utils.resolve_allocation_options({'allocation_method': 'net_change', 'net_change_from_to_rule': 'historical_controlled',
-                                                'historical_transitions_path': 'h.csv', 'historical_proportional_smoothing': True})
+        seals_utils.resolve_allocation_options({'allocation_method': 'net_change', 'net_change_from_to_rule': 'historical_joint_rounding',
+                                                'historical_transitions_source': 'h.csv', 'historical_proportional_smoothing': True})
 
 def test_provenance_ignores_settings_that_do_not_change_maps():
     base = seals_utils.resolve_allocation_options({'allocation_method': 'gridded', 'net_change_from_to_rule': 'proportional'})

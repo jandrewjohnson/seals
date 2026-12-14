@@ -6,10 +6,10 @@ import pytest
 
 from seals import seals_cython_functions, seals_utils
 
-RULES = ['proportional', 'proportional_repaired']
+RULES = ['proportional', 'proportional_capacity']
 
 
-def allocate(request, lulc, layers, rule='proportional_repaired', coefficients=None, valid=None, ha=None, types=None):
+def allocate(request, lulc, layers, rule='proportional_capacity', coefficients=None, valid=None, ha=None, types=None):
     request = np.asarray(request, dtype=float)
     n = len(request)
     request = request.reshape(n, 1, 1) if request.ndim == 1 else request
@@ -133,11 +133,11 @@ def test_scores_that_allow_nothing_are_told_apart_from_a_split_that_fails(square
     request = [4, 4, -4, -4]
     _, report = allocate(request, lulc, layers, 'proportional')
     assert set(report.loc[~report.met, 'reason']) == {'not placed by this split, not shown impossible'}
-    projected, report = allocate(request, lulc, layers, 'proportional_repaired')
+    projected, report = allocate(request, lulc, layers, 'proportional_capacity')
     assert report.met.all() and (projected[lulc == 3] == 1).sum() == 4 and (projected[lulc == 4] == 2).sum() == 4
 
     layers[0] = 0
-    _, report = allocate(request, lulc, layers, 'proportional_repaired')
+    _, report = allocate(request, lulc, layers, 'proportional_capacity')
     unmet = report[~report.met].set_index('class_id').reason.to_dict()
     assert unmet == {1: 'impossible with these scores and requests', 3: 'impossible with these scores and requests'}
 
@@ -247,7 +247,7 @@ def test_a_real_impossibility_next_to_a_minor_one_is_not_confused(two_areas):
     """Class 2 may take nothing at all: its own request is impossible, and so is the part of class 3 that only class 2 could take."""
     coefficients = np.zeros((4, 4))
     coefficients[[0, 2, 3], 0] = 1
-    _, report = allocate([40., 20., -60., 0.], two_areas, np.ones((4, 20, 20)), 'proportional_repaired', coefficients, ha=AREA_STEP)
+    _, report = allocate([40., 20., -60., 0.], two_areas, np.ones((4, 20, 20)), 'proportional_capacity', coefficients, ha=AREA_STEP)
     by_class = report.set_index('class_id')
     assert by_class.met.to_dict() == {1: True, 2: False, 3: False, 4: True}
     assert set(by_class.reason[[2, 3]]) == {'impossible with these scores and requests'}
@@ -387,7 +387,7 @@ def test_unknown_layer_types_raise(square):
         allocate([1, -1, 0, 0], lulc, layers, types=np.array([2, 2, 2, 3]))
 
 
-# Experimental prior-based rules: 'proportional_controlled' (arm B) and 'historical_controlled' (arm C). Tests below that call them by their
+# Experimental prior-based rules: 'proportional_joint_rounding' (arm B) and 'historical_joint_rounding' (arm C). Tests below that call them by their
 # earlier names, 'controlled_proportional_repaired' and 'historical_repaired', also cover those names as aliases.
 # The old rules (arm A) are left as they are, so these tests compare B and C with each other and only label differences from A.
 
@@ -680,7 +680,7 @@ def test_count_margins_the_support_cannot_carry_are_refused_even_when_the_hectar
     assert 'forced_zero_ha' in record and record['status'].startswith('refused: count margins infeasible on pair support')
     assert np.array_equal(projected, lulc) and (report.reason[~report.met] == record['status']).all()
     # The old rule still places the request in its own way; it is not affected by the refusal.
-    assert not np.array_equal(allocate(request, lulc, layers, 'proportional_repaired')[0], lulc)
+    assert not np.array_equal(allocate(request, lulc, layers, 'proportional_capacity')[0], lulc)
 
 
 def test_a_losing_class_with_no_permitted_receiver_is_refused():
@@ -772,7 +772,7 @@ def assert_refusal_reported(report, request, status):
 def test_a_refused_cell_reports_every_nonzero_request_unmet_even_within_one_cell(rule, forbidden, signed_ha):
     # Class 1 may become nothing that gains, so the cell is refused. Every request is within the one-hectare tolerance of a cell.
     lulc, layers = four_class_square(forbidden)
-    projected, report, diagnostics = allocate_with(signed_ha, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_controlled' else None)
+    projected, report, diagnostics = allocate_with(signed_ha, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_joint_rounding' else None)
     assert np.array_equal(projected, lulc)
     assert_refusal_reported(report, signed_ha, diagnostics[0]['status'])
 
@@ -783,7 +783,7 @@ def test_a_count_infeasible_refusal_is_reported_when_requests_are_within_the_lar
     ha = np.ones(lulc.shape)
     ha[7, 7] = 2.0
     request = [-1.5, -1.5, 1.5, 1.5]
-    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_controlled' else None, ha=ha)
+    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_joint_rounding' else None, ha=ha)
     assert diagnostics[0]['status'].startswith('refused: count margins infeasible')
     assert np.array_equal(projected, lulc)
     assert_refusal_reported(report, request, diagnostics[0]['status'])
@@ -796,7 +796,7 @@ def test_a_refusal_in_a_later_pass_leaves_the_cell_unchanged_and_reported(rule):
     ha = np.array([[3., 1, 1, 1], [2, 1, 3, 3], [3, 3, 1, 1], [1, 3, 3, 1]])
     layers = layers_allowing(lulc, 4, [(2, 4), (1, 4), (2, 3)])
     request = [1.25, -3.75, -2.25, 4.75]
-    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_controlled' else None, ha=ha)
+    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_joint_rounding' else None, ha=ha)
     passes = diagnostics[0]['passes']
     assert len(passes) == 2 and passes[0]['placed_cells'] == 3
     assert passes[1]['loss_cells'].tolist() == [0, 2, 1, 0] and passes[1]['gain_cells'].tolist() == [1, 0, 0, 2]

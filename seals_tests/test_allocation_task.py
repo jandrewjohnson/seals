@@ -188,7 +188,7 @@ def test_a_map_without_its_lock_is_refused(tmp_path):
 
 # --- net_change under the regional chain --------------------------------------------------------------------------------------------------
 
-RULES = ['proportional', 'proportional_repaired']
+RULES = ['proportional', 'proportional_capacity']
 
 def year_dir(root, year):
     return os.path.join(root, 'project', 'intermediate', 'scenario_years', *SCENARIO, str(year))

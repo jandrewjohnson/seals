@@ -120,7 +120,7 @@ def seals(p):
         for index, row in p.scenarios_df.iterrows():       
             seals_utils.assign_df_row_to_object_attributes(p, row)    
             
-            for year in p.seals_years:
+            for year in (p.seals_years if hasattr(p, 'seals_years') else p.years):
                 if p.scenario_type != 'baseline':
                     stitched_output_name = 'lulc_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + p.exogenous_label + '_' + p.climate_label + '_' + p.model_label + '_' + p.counterfactual_label + '_' + str(year)
                     expected_path = os.path.join(p.cur_dir, 'stitched_lulc_simplified_scenarios', stitched_output_name + '.tif')
@@ -137,7 +137,9 @@ def seals(p):
             for index, row in p.scenarios_df.iterrows():
                 seals_utils.assign_df_row_to_object_attributes(p, row)
                 if p.scenario_type != 'baseline':
-                    for year in p.seals_years:
+                    historical = seals_utils.uses_history(seals_utils.allocation_options(p))
+                    p.history_baseline_year = seals_utils.scenario_baseline_year(p, row) if historical else None
+                    for year in (p.seals_years if hasattr(p, 'seals_years') else p.years):
                         year_dir = os.path.join(getattr(p, 'allocations_dir', os.path.join(p.cur_dir, 'allocations')), p.exogenous_label, p.climate_label, p.model_label, p.counterfactual_label, str(year))
                         seals_utils.check_allocation_provenance(p, year_dir, True, ' in seals for ' + str(year))
             p.skip_children = True

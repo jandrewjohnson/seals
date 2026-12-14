@@ -1596,6 +1596,8 @@ def allocations(p):
         p.iterator_replacements['years'] = []
         if hasattr(p, 'seals_years'):
             p.iterator_replacements['seals_years'] = []
+        # The base year a history window must end by is the referenced baseline row's, the year initialize_project checked it against.
+        p.iterator_replacements['history_baseline_year'] = []
 
         for index, row in p.scenarios_df.iterrows():
             seals_utils.assign_df_row_to_object_attributes(p, row)
@@ -1670,6 +1672,8 @@ def allocations(p):
                     p.iterator_replacements['model_label'].append(p.model_label)
                     p.iterator_replacements['counterfactual_label'].append(p.counterfactual_label)
                     p.iterator_replacements['key_base_year'].append(p.key_base_year)
+                    p.iterator_replacements['history_baseline_year'].append(
+                        seals_utils.scenario_baseline_year(p, row) if seals_utils.uses_history(row_allocation_options) else None)
                     if hasattr(p, 'seals_key_base_year'):
                         p.iterator_replacements['seals_key_base_year'].append(p.seals_key_base_year[0])
 
@@ -3013,7 +3017,7 @@ def allocation(passed_p=None):
             if allocation_method == 'net_change':
                 # Net gains and net losses are placed together, with the allocator calibration uses. It ignores allow_contracting.
                 report_path = os.path.join(p.cur_dir, 'net_change_allocation_report.csv')
-                # historical_controlled takes the row's history file, validated against this run's changing classes, and its smoothing weight.
+                # historical_joint_rounding takes the row's history file, validated against this run's changing classes, and its smoothing weight.
                 history_ha, _ = seals_utils.historical_transitions_for(p, options)
                 numerics = None if history_ha is None else {'alpha': options['historical_proportional_smoothing']}
                 lulc_projected_array, output_change_arrays, change_happened = seals_utils.allocate_net_change_for_tile(
@@ -3133,6 +3137,8 @@ def stitched_lulc_simplified_scenarios(p):
 
                     # A stitched map, or the tiles it is stitched from, made with other allocation settings is never reused.
                     if hb.path_exists(p.lulc_projected_stitched_path) or os.path.isdir(os.path.join(target_dir, 'allocation_zones')):
+                        historical = seals_utils.uses_history(seals_utils.allocation_options(p))
+                        p.history_baseline_year = seals_utils.scenario_baseline_year(p, row) if historical else None
                         seals_utils.check_allocation_provenance(p, target_dir, True, ' in stitched_lulc_simplified_scenarios for ' + str(year))
 
                     if not hb.path_exists(p.lulc_projected_stitched_path):

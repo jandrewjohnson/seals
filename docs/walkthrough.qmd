@@ -67,8 +67,7 @@ def run_project(p):
     p.base_data_dir = os.path.join(p.user_dir, 'Files', 'base_data')
     p.processing_resolution = 1.0
 
-    seals_initialize_project.initialize_scenarios(p, p.scenario_definitions_filename)   # hb's loader, after a
-    # local-only check of any history file the CSV names
+    hb.initialize_scenarios(p, p.scenario_definitions_filename)
     seals_initialize_project.initialize_project(p)   # seals' model initializer:
     # advanced options + derived attributes; must come AFTER the scenarios load
 

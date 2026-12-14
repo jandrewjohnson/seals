@@ -17,7 +17,7 @@ import test_capacity_routing as routing
 import test_donor_restrictions as donor
 from test_regional_demand_feasibility import IDS, LABELS, NDV, write_raster
 
-RULES = ['proportional', 'proportional_repaired']
+RULES = ['proportional', 'proportional_capacity']
 REPORT = ('allocation_zones', '0_0', 'allocation', 'net_change_allocation_report.csv')
 
 

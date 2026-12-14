@@ -606,17 +606,22 @@ def assign_df_row_to_object_attributes(input_object, input_row):
         input_object.years = seals_years
 
 # The allocator options a scenarios CSV may set per row, with the values a row gets when its cell is blank or the column is absent.
-# A historical_controlled row without historical_proportional_smoothing takes PRIOR_SHARE_NUMERICS['alpha']; every other row leaves it blank.
+# A historical_joint_rounding row without historical_proportional_smoothing takes PRIOR_SHARE_NUMERICS['alpha']; every other row leaves it blank.
 ALLOCATION_OPTION_DEFAULTS = {'allocation_method': 'gridded', 'net_change_from_to_rule': None,
                               'whole_pixel_rounding_experimental': False, 'regional_targets_must_be_met': False,
-                              'historical_transitions_path': None, 'historical_proportional_smoothing': None}
+                              'historical_transitions_source': None, 'historical_proportional_smoothing': None}
 ALLOCATION_METHODS = ('gridded', 'net_change')
-NET_CHANGE_FROM_TO_RULES = ('proportional', 'proportional_repaired', 'proportional_controlled', 'historical_controlled')
+NET_CHANGE_FROM_TO_RULES = ('proportional', 'proportional_capacity', 'proportional_joint_rounding', 'historical_joint_rounding')
 # Other spellings of the same method or rule. Each is replaced by its canonical value before p, a provenance file or a task sees it, so the
 # spelling alone never changes a result or invalidates a cache.
 ALLOCATION_METHOD_ALIASES = {'donor_to_recipient': 'net_change'}
-NET_CHANGE_FROM_TO_RULE_ALIASES = {'proportional_unadjusted': 'proportional', 'proportional_group_adjusted': 'proportional_repaired',
-                                   'controlled_proportional_repaired': 'proportional_controlled', 'historical_repaired': 'historical_controlled'}
+# capacity: the donor-recipient split is adjusted to the pixels each pair can actually supply. joint_rounding: the pair counts are rounded to
+# whole pixels together, keeping each donor's and each recipient's pixel total, before the capacity adjustment.
+NET_CHANGE_FROM_TO_RULE_ALIASES = {'proportional_unadjusted': 'proportional',
+                                   'proportional_repaired': 'proportional_capacity', 'proportional_group_adjusted': 'proportional_capacity',
+                                   'proportional_controlled': 'proportional_joint_rounding',
+                                   'controlled_proportional_repaired': 'proportional_joint_rounding',
+                                   'historical_controlled': 'historical_joint_rounding', 'historical_repaired': 'historical_joint_rounding'}
 HISTORICAL_TRANSITIONS_COLUMNS = ('src_id', 'dst_id', 'src_label', 'dst_label', 'gross_ha', 'window_start_year', 'window_end_year', 'source_label')
 ALLOCATION_PROVENANCE_FILE_NAME = 'allocation_provenance.json'
 
@@ -656,7 +661,7 @@ def resolve_allocation_options(values, where=''):
 
     Raises:
         NameError: an unknown method or from-to rule, a flag that is not true or false, net_change without a from-to rule, a history file or
-            smoothing weight on any row that is not net_change with historical_controlled, historical_controlled without a history file, or a
+            smoothing weight on any row that is not net_change with historical_joint_rounding, historical_joint_rounding without a history file, or a
             smoothing weight that is not a number in [0, 1].
     """
     options = {}
@@ -680,19 +685,19 @@ def resolve_allocation_options(values, where=''):
     if method == 'net_change' and options['net_change_from_to_rule'] is None:
         raise NameError('allocation_method net_change' + where + ' needs net_change_from_to_rule, one of ' + ', '.join(NET_CHANGE_FROM_TO_RULES) +
                         '. The split of losses among gains has no default.')
-    historical = method == 'net_change' and options['net_change_from_to_rule'] == 'historical_controlled'
-    path = options['historical_transitions_path']
+    historical = method == 'net_change' and options['net_change_from_to_rule'] == 'historical_joint_rounding'
+    path = options['historical_transitions_source']
     if historical and path is None:
-        raise NameError('net_change_from_to_rule historical_controlled' + where + ' needs historical_transitions_path, the CSV of gross historical '
+        raise NameError('net_change_from_to_rule historical_joint_rounding' + where + ' needs historical_transitions_source, the CSV of gross historical '
                         'transitions it takes its shares from.')
     if path is not None and not historical:
-        raise NameError('historical_transitions_path' + where + ' is used only by allocation_method net_change with net_change_from_to_rule '
-                        'historical_controlled. Leave it blank for this row, which would otherwise ignore it.')
-    options['historical_transitions_path'] = None if path is None else str(path).strip()
+        raise NameError('historical_transitions_source' + where + ' is used only by allocation_method net_change with net_change_from_to_rule '
+                        'historical_joint_rounding. Leave it blank for this row, which would otherwise ignore it.')
+    options['historical_transitions_source'] = None if path is None else str(path).strip()
     smoothing = options['historical_proportional_smoothing']
     if smoothing is not None:
         if not historical:
-            raise NameError('historical_proportional_smoothing' + where + ' is used only by net_change_from_to_rule historical_controlled. '
+            raise NameError('historical_proportional_smoothing' + where + ' is used only by net_change_from_to_rule historical_joint_rounding. '
                             'Leave it blank for this row, which would otherwise ignore it.')
         try:
             if isinstance(smoothing, (bool, np.bool_)):
@@ -702,7 +707,7 @@ def resolve_allocation_options(values, where=''):
             raise NameError('historical_proportional_smoothing' + where + ' must be a number in [0, 1], not ' + repr(smoothing) + '.')
         if not (np.isfinite(smoothing) and 0.0 <= smoothing <= 1.0):
             raise NameError('historical_proportional_smoothing' + where + ' must be in [0, 1], not ' + repr(smoothing) + '. It is the weight of '
-                            'the proportional shares: 0.05 keeps 95% of the historical shares, 1 gives proportional_controlled.')
+                            'the proportional shares: 0.05 keeps 95% of the historical shares, 1 gives proportional_joint_rounding.')
     elif historical:
         smoothing = float(PRIOR_SHARE_NUMERICS['alpha'])
     options['historical_proportional_smoothing'] = smoothing
@@ -748,7 +753,8 @@ def row_changing_classes(p, row, where=''):
         value = row[name] if name in row.index and not _is_blank_option(row[name]) else getattr(p, name, None)
         path = local_input_path(p, value)
         if path is None:
-            raise NameError(name + where + ' is needed to check the history file\'s classes, but ' + repr(value) + ' is not a local file.')
+            raise NameError(name + where + ' is needed to derive this row\'s changing classes before anything runs, but ' + repr(value)
+                            + ' is not a local file. SEALS does not download it for this check.')
         dicts[name.replace('_path', '_dict')] = hb.utils.get_reclassification_dict_from_df(path, 'src_id', 'dst_id', 'src_label', 'dst_label')
     target = types.SimpleNamespace(**dicts)
     set_class_indices_from_correspondences(target)
@@ -768,6 +774,8 @@ def scenario_baseline_year(p, row, where=''):
             raise NameError('baseline_reference_label' + where + ' must name exactly one baseline row, not ' + repr(reference) + '.')
         source = matches.iloc[0]
     value = source['key_base_year'] if 'key_base_year' in source.index else getattr(p, 'key_base_year', None)
+    if isinstance(value, (list, tuple)):
+        value = value[0] if len(value) else None
     if _is_blank_option(value):
         raise NameError('key_base_year' + where + ' is needed to check that the history window ends by the base year.')
     return int(float(str(value).split()[0]))
@@ -775,7 +783,7 @@ def scenario_baseline_year(p, row, where=''):
 _HISTORICAL_TRANSITIONS_CACHE = {}
 
 def read_historical_transitions(path, class_ids, class_labels, baseline_year, where=''):
-    """Read and validate a historical transitions CSV and assemble it as the matrix historical_controlled takes.
+    """Read and validate a historical transitions CSV and assemble it as the matrix historical_joint_rounding takes.
 
     The file is long format, utf-8 (with or without BOM), one row per source and destination class, with exactly the columns
     HISTORICAL_TRANSITIONS_COLUMNS. gross_ha are gross hectares, never netted against the reverse transition. Pairs not listed are 0. The
@@ -864,29 +872,42 @@ def allocation_provenance(options, history_info=None):
     """The settings that decide what an allocation writes, as stored in allocation_provenance.json and compared before any map is reused.
 
     Only settings that act are recorded: the from-to rule and the whole-pixel flag only under net_change, the history only under
-    historical_controlled. The history is recorded by content hash, window and source label, so moving the file changes nothing.
+    historical_joint_rounding. The history is recorded by content hash, window and source label, so moving the file changes nothing.
     regional_targets_must_be_met is not recorded, because it only stops a run and never changes a map.
     """
     record = {'allocation_method': options['allocation_method']}
     if options['allocation_method'] == 'net_change':
         record['net_change_from_to_rule'] = options['net_change_from_to_rule']
         record['whole_pixel_rounding_experimental'] = bool(options['whole_pixel_rounding_experimental'])
-        if options['net_change_from_to_rule'] == 'historical_controlled':
+        if options['net_change_from_to_rule'] == 'historical_joint_rounding':
             if history_info is None:
-                raise NameError('historical_controlled provenance needs the history file\'s information.')
+                raise NameError('historical_joint_rounding provenance needs the history file\'s information.')
             record['historical_proportional_smoothing'] = float(options['historical_proportional_smoothing'])
             record.update({'historical_transitions_sha256': history_info['sha256'], 'window_start_year': history_info['window_start_year'],
                            'window_end_year': history_info['window_end_year'], 'source_label': history_info['source_label']})
     return record
 
+def uses_history(options):
+    """True when resolved allocator options read a history file: net_change with historical_joint_rounding."""
+    return options['allocation_method'] == 'net_change' and options['net_change_from_to_rule'] == 'historical_joint_rounding'
+
 def historical_transitions_for(p, options):
-    """The history matrix and its information for p's current scenario, or (None, None) when its rule takes no history."""
-    if options['allocation_method'] != 'net_change' or options['net_change_from_to_rule'] != 'historical_controlled':
+    """The history matrix and its information for p's current scenario, or (None, None) when its rule takes no history.
+
+    The window is checked against p.history_baseline_year, the base year of the baseline row the scenario refers to, which every task sets
+    from the scenario's own row (scenario_baseline_year). It is the year check_scenario_allocation_options used, never the projection row's
+    own key_base_year.
+    """
+    if not uses_history(options):
         return None, None
-    path = local_input_path(p, options['historical_transitions_path'])
+    path = local_input_path(p, options['historical_transitions_source'])
     if path is None:
-        raise NameError('historical_transitions_path ' + repr(options['historical_transitions_path']) + ' is not a local file.')
-    return read_historical_transitions(path, p.changing_class_indices, p.changing_class_labels, int(p.key_base_year), ' for ' + str(p.counterfactual_label))
+        raise NameError('historical_transitions_source ' + repr(options['historical_transitions_source']) + ' is not a local file.')
+    if getattr(p, 'history_baseline_year', None) is None:
+        raise NameError('history_baseline_year is not set for ' + str(p.counterfactual_label) + '. Every task that reads a history sets it from '
+                        'the scenario row with seals_utils.scenario_baseline_year.')
+    return read_historical_transitions(path, p.changing_class_indices, p.changing_class_labels, int(p.history_baseline_year),
+                                       ' for ' + str(p.counterfactual_label))
 
 def check_allocation_provenance(p, year_dir, outputs_exist, where=''):
     """Before a task reuses or skips anything in year_dir, check that it was made with the settings p carries now, and record them if new.
@@ -905,6 +926,8 @@ def check_allocation_provenance(p, year_dir, outputs_exist, where=''):
     if hb.path_exists(path):
         with open(path, encoding='utf-8') as f:
             recorded = json.load(f)['settings']
+        if recorded.get('net_change_from_to_rule') is not None:
+            recorded['net_change_from_to_rule'] = canonical_from_to_rule(recorded['net_change_from_to_rule'])
         if recorded != current:
             raise NameError('The allocation outputs in ' + year_dir + where + ' were made with ' + json.dumps(recorded) + ', not the current ' +
                             json.dumps(current) + '. They are not reused. Use a fresh project root (run_mode full, or a new project_name), or '
@@ -919,30 +942,40 @@ def check_allocation_provenance(p, year_dir, outputs_exist, where=''):
                         'allocator made them, and the current settings ' + json.dumps(current) + ' are not the default. Use a fresh project root '
                         '(run_mode full, or a new project_name), or delete this scenario\'s allocation and stitched outputs.')
     os.makedirs(year_dir, exist_ok=True)
-    record = {'settings': current, 'historical_transitions_path': None if history_info is None else history_info['path']}
+    record = {'settings': current, 'historical_transitions_source': None if history_info is None else history_info['path']}
     with open(path, 'w', encoding='utf-8') as f:
         json.dump(record, f, indent=1)
     return current
 
-def check_history_paths_are_local(p, scenarios_df, csv_path):
-    """Refuse a scenarios CSV that names a history file not on local disk, before any of its rows is hydrated.
+CLASS_SCHEME_COLUMNS = ('lulc_correspondence_path', 'coarse_correspondence_path')
 
-    hb.initialize_scenarios hydrates row 0 with p.get_path, which asks the cloud bucket for a file it cannot find locally. A history file is
-    the user's own record of past change and is never downloaded, so every non-blank historical_transitions_path, in any row, must already
-    be a local file. The full check of each file runs later, in check_scenario_allocation_options."""
-    if 'historical_transitions_path' not in scenarios_df.columns:
+def check_shared_class_scheme(p):
+    """Refuse a scenarios CSV whose rows would run with different changing classes.
+
+    Preprocessing, the coarse change rasters and the allocations iterator all use the classes set_derived_attributes derives from row 0's
+    correspondence files, so every row must share them. Rows whose correspondence cells read the same as row 0's (a blank cell takes p's
+    value) share them without any file being read. Otherwise each row's classes are derived from its own files, which must be local, and
+    compared with row 0's. Different files that give the same classes are accepted."""
+    df = p.scenarios_df
+    if len(df) < 2:
         return
-    for position, value in enumerate(scenarios_df['historical_transitions_path']):
-        if not _is_blank_option(value) and local_input_path(p, value) is None:
-            raise NameError('historical_transitions_path ' + repr(str(value).strip()) + ' in scenarios row ' + str(position + 1) + ' of ' +
-                            str(csv_path) + ' is not a local file in the project input directories or base_data. SEALS does not download '
-                            'history files: prepare the file and put it there first.')
-
-def scenarios_name_a_history_file(scenarios_df):
-    """True when any row of scenarios_df gives a historical_transitions_path."""
-    if 'historical_transitions_path' not in scenarios_df.columns:
-        return False
-    return any(not _is_blank_option(value) for value in scenarios_df['historical_transitions_path'])
+    def cell(row, name):
+        value = row[name] if name in row.index and not _is_blank_option(row[name]) else getattr(p, name, None)
+        return None if _is_blank_option(value) else str(value).strip().replace('\\', '/')
+    rows = [row for _, row in df.iterrows()]
+    first = tuple(cell(rows[0], name) for name in CLASS_SCHEME_COLUMNS)
+    if all(tuple(cell(row, name) for name in CLASS_SCHEME_COLUMNS) == first for row in rows[1:]):
+        return
+    csv_name = str(getattr(p, 'scenario_definitions_path', 'the scenarios CSV'))
+    reference = row_changing_classes(p, rows[0], ' in scenarios row 1 of ' + csv_name)
+    for position, row in enumerate(rows[1:], start=2):
+        where = ' in scenarios row ' + str(position) + ' of ' + csv_name
+        classes = row_changing_classes(p, row, where)
+        if classes != reference:
+            raise NameError('Scenarios row ' + str(position) + ' of ' + csv_name + ' changes classes ' + str(classes[1]) + ' (ids ' + str(classes[0])
+                            + '), but row 1 changes ' + str(reference[1]) + ' (ids ' + str(reference[0]) + '). Every task runs with row 1\'s '
+                            'classes, so all rows of one scenarios CSV must share one class scheme. Use a separate scenarios CSV and project '
+                            'for the other scheme.')
 
 def check_scenario_allocation_options(p):
     """Validate the allocator options of every row of p.scenarios_df before anything runs.
@@ -951,20 +984,20 @@ def check_scenario_allocation_options(p):
     column for takes the value p carries (the default, or what the run file set), the same for every row. A row that selects net_change
     must also give its from-to rule in the CSV: this runs inside initialize_project, before a run file could set one on p.
 
-    A historical_controlled row's history file is found locally (never downloaded) and validated against the changing classes of that row's
+    A historical_joint_rounding row's history file is found locally (never downloaded) and validated against the changing classes of that row's
     own correspondence files and against its baseline row's base year. Two projection rows that write the same scenario directory must have
-    the same allocation settings."""
-    if scenarios_name_a_history_file(p.scenarios_df) and getattr(p, 'history_paths_checked_for', None) != p.scenario_definitions_path:
-        raise NameError(str(p.scenario_definitions_path) + ' names a history file but was loaded with hb.initialize_scenarios, which resolves '
-                        'row 0\'s paths with p.get_path and may download a missing one. Load it with '
-                        'seals_initialize_project.initialize_scenarios(p, p.scenario_definitions_filename), which checks every history path '
-                        'on local disk first.')
+    the same allocation settings. calibration_allocation_method may only be blank or change_matrix."""
+    if 'historical_transitions_path' in p.scenarios_df.columns:
+        raise NameError(str(getattr(p, 'scenario_definitions_path', 'The scenarios CSV')) + ' has a historical_transitions_path column. Rename it '
+                        'historical_transitions_source: the value is the local filepath of a history CSV, and a *_path column would be resolved '
+                        'with p.get_path, which may look for it in the cloud bucket.')
+    check_shared_class_scheme(p)
     columns = [name for name in ALLOCATION_OPTION_DEFAULTS if name in p.scenarios_df.columns]
     settings_by_directory = {}
     for position, (_, row) in enumerate(p.scenarios_df.iterrows()):
         values = {name: getattr(p, name, None) for name in ALLOCATION_OPTION_DEFAULTS if name not in columns}
         # The history path is read as written: hydrating it would let p.get_path look in a cloud bucket for a missing file.
-        values.update({name: row[name] if name == 'historical_transitions_path' else hb.parse_attribute_value(p, name, row[name]) for name in columns})
+        values.update({name: row[name] if name == 'historical_transitions_source' else hb.parse_attribute_value(p, name, row[name]) for name in columns})
         label = row['scenario_label'] if 'scenario_label' in row.index else row.get('counterfactual_label', '')
         where = ' in scenarios row ' + str(position + 1) + ' (' + str(label) + ') of ' + str(getattr(p, 'scenario_definitions_path', 'the scenarios CSV'))
         if ('allocation_method' in columns and 'net_change_from_to_rule' not in columns and not _is_blank_option(values['allocation_method'])
@@ -974,10 +1007,10 @@ def check_scenario_allocation_options(p):
                             'method the CSV selects, and the split of losses among gains has no default.')
         options = resolve_allocation_options(values, where)
         history_info = None
-        if options['allocation_method'] == 'net_change' and options['net_change_from_to_rule'] == 'historical_controlled':
-            path = local_input_path(p, options['historical_transitions_path'])
+        if options['allocation_method'] == 'net_change' and options['net_change_from_to_rule'] == 'historical_joint_rounding':
+            path = local_input_path(p, options['historical_transitions_source'])
             if path is None:
-                raise NameError('historical_transitions_path ' + repr(options['historical_transitions_path']) + where + ' is not a local file in '
+                raise NameError('historical_transitions_source ' + repr(options['historical_transitions_source']) + where + ' is not a local file in '
                                 'the project input directories or base_data. SEALS does not download history files.')
             class_ids, class_labels = row_changing_classes(p, row, where)
             _, history_info = read_historical_transitions(path, class_ids, class_labels, scenario_baseline_year(p, row, where), where)
@@ -4037,7 +4070,7 @@ def find_impossible_requests(request, tolerance, donor, can_become, group_ha):
     together = linprog(np.zeros(len(pairs)), A_ub=np.vstack([limits, -moved]), b_ub=np.concatenate([bounds, 1e-6 - needed]), method='highs')
     return alone, together.status == 2
 
-PRIOR_FROM_TO_RULES = ('proportional_controlled', 'historical_controlled')
+PRIOR_FROM_TO_RULES = ('proportional_joint_rounding', 'historical_joint_rounding')
 
 def place_net_change_in_cell(request, start, layers, coefficients, layer_types, valid, class_ids, area, donor, can_become, group_of_cell, from_to_rule,
                              max_passes, history=None, numerics=None, diagnostics=None):
@@ -4048,7 +4081,7 @@ def place_net_change_in_cell(request, start, layers, coefficients, layer_types, 
     diagnostics['status'] says why. Nothing falls back to another rule.
 
     Args:
-        history (array): pooled gross historical transitions for 'historical_controlled', else None.
+        history (array): pooled gross historical transitions for 'historical_joint_rounding', else None.
         numerics (dict): settings as in PRIOR_SHARE_NUMERICS, for the prior-based rules.
         diagnostics (dict): filled with the working margins, the status and one record per pass, if given.
 
@@ -4078,7 +4111,7 @@ def place_net_change_in_cell(request, start, layers, coefficients, layer_types, 
     prior = support = None
     if from_to_rule in PRIOR_FROM_TO_RULES:
         support = pair_support(donor, can_become, n)
-        historical = from_to_rule == 'historical_controlled'
+        historical = from_to_rule == 'historical_joint_rounding'
         prior, fallback, unsupported = transition_prior(loss, gain, support, history if historical else None, numerics['alpha'] if historical else 1.0)
         record.update({'pair_support': support, 'prior_ha': prior, 'history_fallback_classes': [int(class_ids[k]) for k in np.flatnonzero(fallback)]})
         if unsupported.any():
@@ -4116,7 +4149,7 @@ def place_net_change_in_cell(request, start, layers, coefficients, layer_types, 
         if prior is None:
             flows = split_losses_among_gains(loss_cells, gain_cells)
             step['preferred'] = flows
-            if from_to_rule == 'proportional_repaired':
+            if from_to_rule == 'proportional_capacity':
                 flows, step['largest_placeable'] = placeable_flows(loss_cells, gain_cells, flows, donor, can_become, group_sizes)
         else:
             preferred, info = preferred_flows_from_prior(prior, loss_cells, gain_cells, support, numerics)
@@ -4164,12 +4197,12 @@ def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, v
 
     from_to_rule:
         'proportional': every gaining class takes from every losing class in proportion to its request.
-        'proportional_repaired': the same, changed as little as needed where the split, but not the totals, could not be placed. When several changes
+        'proportional_capacity': the same, changed as little as needed where the split, but not the totals, could not be placed. When several changes
             are equally small, the solver picks one, so renaming the classes can change it.
-        'proportional_controlled' (experimental): the proportional shares, restricted to the pairs the cells allow, fitted to each pass's
+        'proportional_joint_rounding' (experimental): the proportional shares, restricted to the pairs the cells allow, fitted to each pass's
             whole-cell totals (fit_to_margins), rounded with every pair at the floor or ceiling of its share (round_to_margins), then repaired as
-            above. It differs from 'proportional_repaired' only in how the split is rounded and in respecting pair support before the repair.
-        'historical_controlled' (experimental): as 'proportional_controlled', with each donor's shares taken from history_ha mixed with the
+            above. It differs from 'proportional_capacity' only in how the split is rounded and in respecting pair support before the repair.
+        'historical_joint_rounding' (experimental): as 'proportional_joint_rounding', with each donor's shares taken from history_ha mixed with the
             proportional shares by numerics['alpha'] (transition_prior). With alpha = 1, or no history for a donor, it equals the line above.
         Aliases (NET_CHANGE_FROM_TO_RULE_ALIASES) are accepted and replaced by these names first: 'proportional_unadjusted',
             'proportional_group_adjusted', and the earlier names 'controlled_proportional_repaired' and 'historical_repaired'.
@@ -4185,7 +4218,7 @@ def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, v
         valid_mask (array): 1 where a cell may change. Protected land is 0 and gives nothing.
         class_ids (array): ids of the classes in the coefficients' order.
         ha (array): (rows, cols) hectares of each cell.
-        history_ha (array): (n_classes, n_classes) pooled gross historical transition hectares, row class to column class, for 'historical_controlled'.
+        history_ha (array): (n_classes, n_classes) pooled gross historical transition hectares, row class to column class, for 'historical_joint_rounding'.
         numerics (dict): overrides of PRIOR_SHARE_NUMERICS for the experimental rules.
         diagnostics (list): if given, one dict per coarse cell is appended with its row, column and what place_net_change_in_cell recorded.
 
@@ -4201,8 +4234,8 @@ def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, v
     if from_to_rule not in NET_CHANGE_FROM_TO_RULES:
         raise NameError('from_to_rule must be one of ' + ', '.join(NET_CHANGE_FROM_TO_RULES) + ' (or an alias in NET_CHANGE_FROM_TO_RULE_ALIASES), not ' +
                         str(from_to_rule))
-    if (from_to_rule == 'historical_controlled') != (history_ha is not None):
-        raise NameError('history_ha is required by historical_controlled and used by no other rule.')
+    if (from_to_rule == 'historical_joint_rounding') != (history_ha is not None):
+        raise NameError('history_ha is required by historical_joint_rounding and used by no other rule.')
     numerics = dict(PRIOR_SHARE_NUMERICS, **(numerics or {}))
     class_ids, layer_types = np.asarray(class_ids, dtype=np.int64), np.asarray(layer_types, dtype=np.int64)
     lulc, valid_mask = np.asarray(lulc, dtype=np.int64), np.asarray(valid_mask, dtype=np.int64)
@@ -4267,7 +4300,7 @@ def allocate_net_change_for_tile(coarse_change_3d, lulc, layers_3d, coefficients
         class_ids, class_labels: the changing classes, in the order of coarse_change_3d.
         from_to_rule (str): see allocate_net_change. There is no default.
         report_path (str): where the report is written, with a class_label column added.
-        history_ha (array): for historical_controlled only, as in allocate_net_change.
+        history_ha (array): for historical_joint_rounding only, as in allocate_net_change.
         numerics (dict): overrides of PRIOR_SHARE_NUMERICS, as in allocate_net_change.
 
     Returns:

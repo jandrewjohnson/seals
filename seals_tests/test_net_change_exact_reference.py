@@ -23,8 +23,8 @@ import pytest
 from seals import seals_utils
 
 CLASS_IDS = np.array([1, 2, 3])
-RULES = ('proportional', 'proportional_repaired', 'proportional_controlled', 'historical_controlled')
-# Pooled gross transitions for historical_controlled, row class to column class. Class 1 went mostly to 3, class 2 mostly to 1.
+RULES = ('proportional', 'proportional_capacity', 'proportional_joint_rounding', 'historical_joint_rounding')
+# Pooled gross transitions for historical_joint_rounding, row class to column class. Class 1 went mostly to 3, class 2 mostly to 1.
 HISTORY_HA = np.array([[0.0, 1.0, 9.0], [6.0, 0.0, 2.0], [3.0, 3.0, 0.0]])
 SUITABILITY = np.array([[0.9, 0.8, 0.7], [0.6, 0.5, 0.4], [0.3, 0.2, 0.1]])
 
@@ -59,7 +59,7 @@ def layers_for(fixture):
 
 def allocate(fixture, rule):
     layers, coefficients, types = layers_for(fixture)
-    history = HISTORY_HA if rule == 'historical_controlled' else None
+    history = HISTORY_HA if rule == 'historical_joint_rounding' else None
     return seals_utils.allocate_net_change(fixture['request'].reshape(3, 1, 1), fixture['start'], layers, coefficients, types, fixture['valid'],
                                            CLASS_IDS, fixture['ha'], rule, history_ha=history)
 
@@ -114,7 +114,7 @@ def exact_reference_rows(cases=CASES, rules=RULES):
         for rule in rules:
             diagnostics = []
             layers, coefficients, types = layers_for(fixture)
-            history = HISTORY_HA if rule == 'historical_controlled' else None
+            history = HISTORY_HA if rule == 'historical_joint_rounding' else None
             final, report = seals_utils.allocate_net_change(fixture['request'].reshape(3, 1, 1), fixture['start'], layers, coefficients, types,
                                                             fixture['valid'], CLASS_IDS, fixture['ha'], rule, history_ha=history, diagnostics=diagnostics)
             vector = residuals(fixture, final)
@@ -176,12 +176,12 @@ def test_protected_pixels_never_change(rule):
     final, _ = allocate(fixture, rule)
     assert np.array_equal(final[fixture['valid'] == 0], fixture['start'][fixture['valid'] == 0])
 
-@pytest.mark.parametrize('rule', ('proportional_controlled', 'historical_controlled'))
+@pytest.mark.parametrize('rule', ('proportional_joint_rounding', 'historical_joint_rounding'))
 @pytest.mark.parametrize('fixture', CASES, ids=[c['name'] for c in CASES])
 def test_a_refused_cell_is_unchanged_and_reports_every_nonzero_request(fixture, rule):
     diagnostics = []
     layers, coefficients, types = layers_for(fixture)
-    history = HISTORY_HA if rule == 'historical_controlled' else None
+    history = HISTORY_HA if rule == 'historical_joint_rounding' else None
     final, report = seals_utils.allocate_net_change(fixture['request'].reshape(3, 1, 1), fixture['start'], layers, coefficients, types,
                                                     fixture['valid'], CLASS_IDS, fixture['ha'], rule, history_ha=history, diagnostics=diagnostics)
     if diagnostics[0]['status'] == 'ok':

@@ -123,8 +123,8 @@ def test_without_columns_a_run_file_setting_reaches_every_child(tmp_path, monkey
     """Without a CSV column, what the run file sets on p after initialize_project applies to every row, as before."""
     columns = list(scenario_row('bau'))
     p = initialize(str(tmp_path), [scenario_row('bau'), scenario_row('policy')], monkeypatch, columns=columns)
-    p.allocation_method, p.net_change_from_to_rule, p.regional_targets_must_be_met = 'net_change', 'proportional_repaired', True
-    assert set(execute(p).values()) == {('net_change', 'proportional_repaired', False, True)}
+    p.allocation_method, p.net_change_from_to_rule, p.regional_targets_must_be_met = 'net_change', 'proportional_capacity', True
+    assert set(execute(p).values()) == {('net_change', 'proportional_capacity', False, True)}
 
 @pytest.mark.parametrize('options, message', [
     (dict(allocation_method='net_change'), 'needs net_change_from_to_rule'),

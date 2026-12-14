@@ -25,7 +25,7 @@ def run_project(p):
     p.processing_resolution = 1.0 # In degrees. Must be in pyramid_compatible_resolutions
 
     # Scenarios: the baseline row names the observed period to fit, as its base_years.
-    seals_initialize_project.initialize_scenarios(p, p.scenario_definitions_filename)
+    hb.initialize_scenarios(p, p.scenario_definitions_filename)
 
     # Seals' model initializer. Must come after the scenarios load (EE Spec ordering rule).
     seals_initialize_project.initialize_project(p)
