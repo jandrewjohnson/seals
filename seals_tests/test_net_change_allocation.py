@@ -385,3 +385,474 @@ def test_unknown_layer_types_raise(square):
     lulc, layers = square
     with pytest.raises(NameError):
         allocate([1, -1, 0, 0], lulc, layers, types=np.array([2, 2, 2, 3]))
+
+
+# Experimental prior-based rules: 'controlled_proportional_repaired' (arm B) and 'historical_repaired' (arm C).
+# The old rules (arm A) are left as they are, so these tests compare B and C with each other and only label differences from A.
+
+PRIOR_RULES = list(seals_utils.PRIOR_FROM_TO_RULES)
+
+
+def allocate_with(request, lulc, layers, rule, history=None, valid=None, ha=None, numerics=None):
+    """allocate_net_change with identity coefficients, additive layers and unit cells unless given, returning the map, report and diagnostics."""
+    request = np.asarray(request, dtype=float)
+    n = len(request)
+    request = request.reshape(n, 1, 1) if request.ndim == 1 else request
+    diagnostics = []
+    projected, report = seals_utils.allocate_net_change(
+        request, lulc, layers, np.eye(n), np.full(n, 2), np.ones(lulc.shape, np.int64) if valid is None else valid, np.arange(1, n + 1),
+        np.ones(lulc.shape) if ha is None else ha, rule, history_ha=history, numerics=numerics, diagnostics=diagnostics)
+    return projected, report, diagnostics
+
+
+def layers_allowing(lulc, n, forbidden=()):
+    """One additive layer per class, positive everywhere except where a (from_class, to_class) pair in forbidden makes it 0."""
+    layers = np.random.default_rng(3).random((n, *lulc.shape)) + .01
+    for source, destination in forbidden:
+        layers[destination - 1][lulc == source] = 0.0
+    return layers
+
+
+def test_the_two_by_two_fit_matches_the_hand_derived_kullback_leibler_solution():
+    support = np.zeros((4, 4), bool)
+    support[:2, 2:] = True
+    history = np.zeros((4, 4))
+    history[0, 2:], history[1, 2:] = [.9, .1], [.2, .8]
+    loss, gain = np.array([60., 40, 0, 0]), np.array([0, 0, 70., 30])
+    prior, fallback, unsupported = seals_utils.transition_prior(loss, gain, support, history, 0.05)
+    assert np.allclose(prior[:2, 2:], [[53.4, 6.6], [9, 31]]) and not fallback.any() and not unsupported.any()
+    fitted, _, residual, converged = seals_utils.fit_to_margins(prior, loss, gain, support, 1e-9)
+    theta = prior[0, 2] * prior[1, 3] / (prior[0, 3] * prior[1, 2])
+    # The fit keeps the prior's cross-ratio: x (L2 - G1 + x) = theta (L1 - x) (G1 - x), the root inside (0, min(L1, G1)).
+    a, b, c = theta - 1, -(theta * (60 + 70) + (40 - 70)), theta * 60 * 70
+    x = (-b - np.sqrt(b * b - 4 * a * c)) / (2 * a)
+    assert converged and residual <= 1e-9 and abs(fitted[0, 2] - x) < 1e-6 and abs(x - 56.18081) < 1e-5
+    assert abs(fitted[0, 2] * fitted[1, 3] / (fitted[0, 3] * fitted[1, 2]) - theta) < 1e-6
+    # The generalized KL objective along the one free parameter is smallest at the fit.
+    grid = np.linspace(x - 1, x + 1, 2001)
+    objective = [sum(f * np.log(f / q) - f + q for f, q in zip([t, 60 - t, 70 - t, t - 30], prior[[0, 0, 1, 1], [2, 3, 2, 3]])) for t in grid]
+    assert abs(grid[int(np.argmin(objective))] - x) < 2e-3
+
+
+def test_alpha_one_and_empty_history_give_the_proportional_prior_bit_for_bit():
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        n = int(rng.integers(3, 8))
+        losers = rng.random(n) < .5
+        losers[0], losers[-1] = True, False
+        loss, gain = np.where(losers, rng.random(n) * 50, 0.0), np.where(losers, 0.0, rng.random(n) * 50)
+        support = rng.random((n, n)) < .8
+        history = rng.random((n, n)) * 100
+        proportional, _, unsupported = seals_utils.transition_prior(loss, gain, support)
+        assert np.array_equal(proportional, seals_utils.transition_prior(loss, gain, support, history, 1.0)[0])
+        empty, fallback, _ = seals_utils.transition_prior(loss, gain, support, np.zeros((n, n)), 0.05)
+        assert np.array_equal(proportional, empty) and np.array_equal(fallback, (loss > 0) & ~unsupported)
+
+
+def test_a_donor_without_history_on_its_current_receivers_falls_back_and_is_flagged():
+    support = np.ones((3, 3), bool)
+    history = np.zeros((3, 3))
+    history[0, 1], history[1, 2] = 5.0, 5.0   # class 1's only history is toward class 2, which does not gain now
+    prior, fallback, _ = seals_utils.transition_prior(np.array([0., 4, 6]), np.array([10., 0, 0]), support, history, 0.05)
+    assert fallback.tolist() == [False, True, True] and np.allclose(prior[1:, 0], [4, 6])
+
+
+def test_alpha_zero_on_an_all_positive_history_that_already_has_the_margins_returns_the_history():
+    history = np.array([[0, 0, 20., 40], [0, 0, 50, 10], [0] * 4, [0] * 4])
+    loss, gain = history.sum(axis=1), history.sum(axis=0)
+    prior, _, _ = seals_utils.transition_prior(loss, gain, history > 0, history, 0.0)
+    fitted, _, _, converged = seals_utils.fit_to_margins(prior, loss, gain, history > 0, 1e-9)
+    assert converged and np.allclose(fitted, history, atol=1e-8)
+
+
+def test_restricted_support_changes_the_proportional_split_and_scaling_does_not_change_the_fit():
+    support = np.array([[False, False, True, True], [False, False, False, True], [False] * 4, [False] * 4])
+    loss, gain = np.array([6., 4, 0, 0]), np.array([0, 0, 5., 5])
+    prior, _, _ = seals_utils.transition_prior(loss, gain, support)
+    fitted, _, _, converged = seals_utils.fit_to_margins(prior, loss, gain, support, 1e-9)
+    assert converged and np.allclose(fitted[:2, 2:], [[5, 1], [0, 4]])
+    # The old outer product would ask for 2 cells from class 1 to class 3, which the support forbids.
+    assert seals_utils.split_losses_among_gains(loss.astype(int), gain.astype(int))[1, 2] == 2
+    for scale in (1e-6, 1e3, 1e9):
+        refit, _, _, _ = seals_utils.fit_to_margins(prior * scale, loss, gain, support, 1e-9)
+        assert np.allclose(refit, fitted, atol=1e-8)
+
+
+def test_an_edge_forced_to_zero_by_the_margins_is_removed_before_the_fit():
+    support = np.zeros((3, 3), bool)
+    for pair in [(0, 0), (0, 1), (1, 0), (2, 1), (2, 2)]:
+        support[pair] = True
+    row, column = np.array([1., 1, 2]), np.array([2., 1, 1])
+    slow = seals_utils.fit_to_margins(support.astype(float), row, column, support, 1e-9, 10000)
+    assert not slow[3]   # on the full support the scaling only approaches the boundary
+    feasibility = seals_utils.support_feasibility(row, column, support)
+    assert feasibility['status'] == 'feasible' and feasibility['forced_zero'] == [(0, 1)]
+    fitted, iterations, _, converged = seals_utils.fit_to_margins(support.astype(float), row, column, feasibility['reduced_support'], 1e-9)
+    assert converged and iterations <= 2 and np.allclose(fitted, [[1, 0, 0], [1, 0, 0], [0, 1, 1]])
+
+
+@pytest.mark.parametrize('epsilon', [1e-10, 1e-8, 1e-7, 1e-4])
+def test_a_tiny_positive_edge_is_kept_and_its_largest_flow_is_exact(epsilon):
+    # The only feasible matrix is [[1 - epsilon, epsilon], [0, 1 + epsilon]], so edge (0, 1) carries epsilon and must not be removed.
+    support = np.array([[True, True], [False, True]])
+    feasibility = seals_utils.support_feasibility(np.array([1., 1]), np.array([1 - epsilon, 1 + epsilon]), support)
+    assert feasibility['status'] == 'feasible' and feasibility['forced_zero'] == [] and feasibility['reduced_support'][0, 1]
+    assert feasibility['largest_share'][(0, 1)] == pytest.approx(epsilon / 2, rel=1e-6)
+    exact = seals_utils.support_feasibility(np.array([1., 1]), np.array([1., 1]), support)
+    assert exact['forced_zero'] == [(0, 1)] and exact['largest_share'][(0, 1)] == 0
+
+
+def test_a_near_boundary_hectare_split_is_refused_as_a_numerical_failure_not_placed_without_the_edge():
+    # Classes 1 and 2 lose 1 ha each. Class 1 may become 3 or 4, class 2 only 4. Class 3 gains 1 - epsilon, so class 1 -> 4 must carry epsilon.
+    lulc = np.repeat([1, 2, 3, 4], 4).reshape(4, 4)
+    layers = layers_allowing(lulc, 4, [(2, 3)])
+    epsilon = 1e-10
+    projected, report, diagnostics = allocate_with([-1, -1, 1 - epsilon, 1 + epsilon], lulc, layers, 'historical_repaired', np.ones((4, 4)))
+    record = diagnostics[0]
+    assert record['forced_zero_ha'] == [] and record['largest_share_ha'][(0, 3)] == pytest.approx(epsilon / 2, rel=1e-6)
+    assert record['status'].startswith('refused: numerical failure: hectare fit did not converge')
+    assert np.array_equal(projected, lulc) and (report.reason[~report.met] == record['status']).all()
+
+
+def test_count_margins_keep_a_one_cell_edge_at_any_total():
+    for total in (10, 10 ** 6, 10 ** 12):
+        feasibility = seals_utils.support_feasibility(np.array([1, total], np.int64), np.array([total, 1], np.int64), np.ones((2, 2), bool))
+        assert feasibility['status'] == 'feasible' and feasibility['forced_zero'] == [] and feasibility['reduced_support'].all()
+
+
+def test_exact_edge_maxima_agree_with_a_linear_program():
+    from scipy.optimize import linprog
+    rng = np.random.default_rng(0)
+    for _ in range(200):
+        support = rng.random((int(rng.integers(1, 6)), int(rng.integers(1, 6)))) < .5
+        cells = np.where(support, rng.integers(0, 4, support.shape), 0)
+        row, column = cells.sum(axis=1), cells.sum(axis=0)
+        feasibility = seals_utils.support_feasibility(row, column, support)
+        assert feasibility['status'] == 'feasible'
+        edges = [tuple(e) for e in np.argwhere(support & (row[:, None] > 0) & (column[None, :] > 0))]
+        equal = np.array([[float(e[0] == i) for e in edges] for i in np.flatnonzero(row > 0)]
+                         + [[float(e[1] == j) for e in edges] for j in np.flatnonzero(column > 0)])
+        for k, edge in enumerate(edges):
+            cost = np.zeros(len(edges))
+            cost[k] = -1
+            largest = -linprog(cost, A_eq=equal, b_eq=np.concatenate([row[row > 0], column[column > 0]]), bounds=(0, None), method='highs').fun
+            assert abs(largest / row.sum() - feasibility['largest_share'][edge]) < 1e-9
+            assert (edge in feasibility['forced_zero']) == (largest < .5)
+
+
+def test_margins_the_support_cannot_carry_are_infeasible():
+    support = np.array([[False, True], [False, True]])
+    assert seals_utils.support_feasibility(np.array([6., 4]), np.array([5., 5]), support)['status'] == 'infeasible'
+    assert seals_utils.support_feasibility(np.array([6., 4]), np.array([5., 4]), np.ones((2, 2), bool))['status'] == 'infeasible'
+    assert seals_utils.support_feasibility(np.zeros(2), np.zeros(2), support)['status'] == 'feasible'
+
+
+def test_no_cells_to_move_gives_a_zero_matrix_without_dividing():
+    with np.errstate(all='raise'):
+        cells, info = seals_utils.preferred_flows_from_prior(np.zeros((3, 3)), np.zeros(3, np.int64), np.zeros(3, np.int64), np.ones((3, 3), bool),
+                                                             seals_utils.PRIOR_SHARE_NUMERICS)
+        fitted = seals_utils.fit_to_margins(np.ones((3, 3)), np.zeros(3), np.zeros(3), np.ones((3, 3), bool), 1e-9)
+    assert info['status'] == 'ok' and not cells.any() and cells.dtype == np.int64 and not fitted[0].any() and fitted[3]
+
+
+def oracle_rounding(exact, row, column, support):
+    """Every floor-or-ceiling whole matrix with these margins, and the one the declared order picks: the inclusion vector, read in that order, largest."""
+    floors = np.floor(exact).astype(np.int64)
+    remainder = exact - floors
+    order = sorted((p for p in range(exact.size) if support.flat[p] and remainder.flat[p] > 0),
+                   key=lambda p: (-np.round(remainder.flat[p], 9), -exact.flat[p], p))
+    assert 2 ** len(order) <= 65536
+    valid = []
+    for bits in itertools.product((1, 0), repeat=len(order)):
+        cells = floors.copy()
+        for p, bit in zip(order, bits):
+            cells.flat[p] += bit
+        if np.array_equal(cells.sum(axis=1), row) and np.array_equal(cells.sum(axis=0), column):
+            valid.append(cells)
+    return valid
+
+
+def test_controlled_rounding_agrees_with_an_exhaustive_oracle():
+    rng = np.random.default_rng(7)
+    checked = 0
+    while checked < 150:
+        n_rows, n_columns = int(rng.integers(1, 5)), int(rng.integers(1, 5))
+        support = rng.random((n_rows, n_columns)) < .75
+        if not support.any():
+            continue
+        prior = np.where(support, rng.random((n_rows, n_columns)), 0)
+        cells = rng.multinomial(int(rng.integers(0, 15)), prior.ravel() / prior.sum()).reshape(n_rows, n_columns)
+        row, column = cells.sum(axis=1), cells.sum(axis=0)
+        feasibility = seals_utils.support_feasibility(row, column, support)
+        exact, _, _, converged = seals_utils.fit_to_margins(prior, row, column, feasibility['reduced_support'], 1e-9)
+        if not converged or (np.floor(exact) != exact).sum() > 16:
+            continue
+        rounded, status = seals_utils.round_to_margins(exact, row, column, feasibility['reduced_support'])
+        valid = oracle_rounding(np.where(np.abs(exact - np.round(exact)) <= 1e-8, np.round(exact), exact), row, column, feasibility['reduced_support'])
+        assert status == 'snapped' and valid and any(np.array_equal(rounded, v) for v in valid)
+        assert np.array_equal(rounded, valid[0])   # product((1, 0)) lists the declared order's preferred choice first
+        checked += 1
+
+
+def test_controlled_rounding_finds_a_completion_where_a_plain_greedy_stops():
+    exact = np.array([[.5, 0, .5], [.5, .5, 0], [2, 2.5, 2.5]])
+    rounded, status = seals_utils.round_to_margins(exact, [1, 1, 7], [3, 3, 3], np.ones((3, 3), bool))
+    assert rounded.tolist() == [[0, 0, 1], [1, 0, 0], [2, 3, 2]] and status == 'snapped'
+
+
+def test_the_all_two_thirds_case_shows_that_arms_a_and_b_can_round_differently():
+    old = seals_utils.split_losses_among_gains([2, 2, 2, 0, 0, 0], [0, 0, 0, 2, 2, 2])[:3, 3:]
+    new, _ = seals_utils.round_to_margins(np.full((3, 3), 2 / 3), [2, 2, 2], [2, 2, 2], np.ones((3, 3), bool))
+    # Both keep every row and column total. The old greedy gives one pair 2 cells, above the ceiling of 2/3, which controlled rounding cannot.
+    assert old.tolist() == [[1, 1, 0], [1, 1, 0], [0, 0, 2]] and new.tolist() == [[1, 1, 0], [1, 0, 1], [0, 1, 1]]
+    assert np.array_equal(new, seals_utils.round_to_margins(np.full((3, 3), 2 / 3), [2, 2, 2], [2, 2, 2], np.ones((3, 3), bool))[0])
+
+
+def test_rounding_handles_zero_rows_whole_values_and_both_sides_of_a_whole_number():
+    support = np.ones((3, 2), bool)
+    exact = np.array([[0., 0], [2, 1], [1, 3]])
+    assert seals_utils.round_to_margins(exact, [0, 3, 4], [3, 4], support)[0].tolist() == exact.tolist()
+    for error in (-5e-9, 5e-9):
+        near = np.array([[1 + error, 1 - error], [2 - error, 1 + error]])
+        rounded, status = seals_utils.round_to_margins(near, [2, 3], [3, 2], np.ones((2, 2), bool))
+        assert rounded.tolist() == [[1, 1], [2, 1]] and status == 'snapped'
+    # Outside the snapping tolerance the value keeps its fraction and is rounded by remainder.
+    rounded, _ = seals_utils.round_to_margins(np.array([[1.4, .6], [.6, 1.4]]), [2, 2], [2, 2], np.ones((2, 2), bool))
+    assert rounded.tolist() == [[1, 1], [1, 1]]
+
+
+def four_class_square(forbidden=()):
+    lulc = np.repeat([1, 2, 3, 4], 16).reshape(8, 8)
+    return lulc, layers_allowing(lulc, 4, forbidden)
+
+
+@pytest.mark.parametrize('seed', range(6))
+def test_experimental_maps_meet_requests_and_respect_sources_protection_and_forbidden_pairs(seed):
+    rng = np.random.default_rng(seed)
+    n, size = 7, 16
+    lulc = rng.integers(1, n + 1, (size, size))
+    forbidden = [(1, 5), (2, 6)]
+    layers = layers_allowing(lulc, n, forbidden)
+    valid = np.ones(lulc.shape, np.int64)
+    valid[:4, :4] = 0
+    stock = np.array([((lulc == i) & (valid == 1)).sum() for i in range(1, n + 1)])
+    loss = np.zeros(n)
+    loss[:3] = np.floor(stock[:3] * .3)
+    gain = np.zeros(n)
+    gain[3:] = rng.multinomial(int(loss.sum()), np.ones(4) / 4)
+    history = rng.random((n, n)) * 10
+    for rule, history_ha in (('controlled_proportional_repaired', None), ('historical_repaired', history)):
+        projected, report, diagnostics = allocate_with(gain - loss, lulc, layers, rule, history_ha, valid)
+        changed = projected != lulc
+        assert diagnostics[0]['status'] == 'ok' and report.met.all()
+        assert np.array_equal(projected[valid == 0], lulc[valid == 0])
+        assert np.isin(lulc[changed], [1, 2, 3]).all() and np.isin(projected[changed], [4, 5, 6, 7]).all()
+        assert not ((lulc == 1) & (projected == 5)).any() and not ((lulc == 2) & (projected == 6)).any()
+        assert np.array_equal(areas(projected, n) - areas(lulc, n), gain - loss)
+
+
+def test_historical_with_alpha_one_or_no_history_equals_controlled_proportional_in_flows_and_maps():
+    rng = np.random.default_rng(11)
+    n = 6
+    lulc = rng.integers(1, n + 1, (16, 16))
+    layers = layers_allowing(lulc, n, [(1, 4)])
+    stock = areas(lulc, n)
+    request = np.zeros(n)
+    request[:3] = -np.floor(stock[:3] * .25)
+    request[3:] = rng.multinomial(int(-request.sum()), [.2, .3, .5])
+    reference = allocate_with(request, lulc, layers, 'controlled_proportional_repaired')
+    history = rng.random((n, n)) * 50
+    for history_ha, numerics in ((history, {'alpha': 1.0}), (np.zeros((n, n)), None)):
+        projected, report, diagnostics = allocate_with(request, lulc, layers, 'historical_repaired', history_ha, numerics=numerics)
+        assert np.array_equal(projected, reference[0]) and report.equals(reference[1])
+        assert all(np.array_equal(a['flows'], b['flows']) for a, b in zip(diagnostics[0]['passes'], reference[2][0]['passes']))
+    learned = allocate_with(request, lulc, layers, 'historical_repaired', history)
+    assert learned[2][0]['status'] == 'ok' and learned[1].met.all()
+
+
+def test_count_margins_the_support_cannot_carry_are_refused_even_when_the_hectares_could_be():
+    # Class 1 may only become class 4. Whole cells give class 1 two cells to lose but class 4 only one to gain.
+    lulc, layers = four_class_square([(1, 3)])
+    request = [-1.5, -1.5, 1.5, 1.5]
+    projected, report, diagnostics = allocate_with(request, lulc, layers, 'historical_repaired', np.ones((4, 4)))
+    record = diagnostics[0]
+    assert 'forced_zero_ha' in record and record['status'].startswith('refused: count margins infeasible on pair support')
+    assert np.array_equal(projected, lulc) and (report.reason[~report.met] == record['status']).all()
+    # The old rule still places the request in its own way; it is not affected by the refusal.
+    assert not np.array_equal(allocate(request, lulc, layers, 'proportional_repaired')[0], lulc)
+
+
+def test_a_losing_class_with_no_permitted_receiver_is_refused():
+    lulc, layers = four_class_square([(1, 3), (1, 4)])
+    projected, report, diagnostics = allocate_with([-3, -3, 3, 3], lulc, layers, 'controlled_proportional_repaired')
+    assert diagnostics[0]['status'] == 'refused: positive donor with no permissible recipient, classes [1]'
+    assert np.array_equal(projected, lulc) and not report.met.all()
+
+
+def test_zero_total_demand_leaves_the_map_unchanged_whatever_the_history():
+    lulc, layers = four_class_square()
+    history = np.array([[0, 5, 0, 0], [5, 0, 0, 0], [0, 0, 0, 5], [0, 0, 5, 0.]])
+    projected, report, diagnostics = allocate_with([0, 0, 0, 0], lulc, layers, 'historical_repaired', history)
+    assert np.array_equal(projected, lulc) and report.met.all() and diagnostics[0]['status'] == 'ok' and diagnostics[0]['passes'] == []
+
+
+def test_shared_group_capacity_is_reported_as_a_shortfall_and_the_repair_distance_is_recorded():
+    # Class 1 loses 4 cells to classes 3 (1 cell) and 4 (3 cells). Only one class-1 cell may become class 4, so pair support allows the split
+    # but the shared cells cannot carry it.
+    lulc = np.repeat([1, 2, 3, 4], 4).reshape(4, 4)
+    layers = layers_allowing(lulc, 4, [(1, 4)])
+    layers[3][0, 0] = .5
+    projected, report, diagnostics = allocate_with([-4, 0, 1, 3], lulc, layers, 'controlled_proportional_repaired')
+    first = diagnostics[0]['passes'][0]
+    assert diagnostics[0]['status'] == 'ok' and first['largest_placeable'] < first['loss_cells'].sum()
+    assert first['preferred'][0, 3] == 3 and first['flows'][0, 3] <= 1 and np.abs(first['flows'] - first['preferred']).sum() > 0
+    assert not report.met.all() and ((lulc == 1) & (projected == 4)).sum() <= 1
+
+
+def test_plain_proportional_splits_expose_kernel_short_placement():
+    lulc = np.repeat([1, 2, 3, 4], 4).reshape(4, 4)
+    layers = layers_allowing(lulc, 4, [(1, 4)])
+    diagnostics = []
+    projected, report = seals_utils.allocate_net_change(np.array([-2., -2, 2, 2])[:, None, None], lulc, layers, np.eye(4), np.full(4, 2),
+                                                        np.ones(lulc.shape, np.int64), np.arange(1, 5), np.ones(lulc.shape), 'proportional',
+                                                        diagnostics=diagnostics)
+    first = diagnostics[0]['passes'][0]
+    assert first['flows'][0, 3] > 0 and first['placed_cells'] < first['flows'].sum()
+
+
+def test_unequal_cell_areas_are_audited_against_the_original_request():
+    rng = np.random.default_rng(5)
+    lulc = rng.integers(1, 5, (12, 12))
+    ha = np.linspace(.7, 1.3, 12)[:, None] * np.ones((1, 12))
+    layers = layers_allowing(lulc, 4)
+    request = np.array([-9.3, -6.1, 7.4, 8.0])
+    for rule, history in (('controlled_proportional_repaired', None), ('historical_repaired', rng.random((4, 4)))):
+        projected, report, diagnostics = allocate_with(request, lulc, layers, rule, history, ha=ha)
+        final = np.array([ha[projected == i].sum() for i in range(1, 5)]) - np.array([ha[lulc == i].sum() for i in range(1, 5)])
+        assert np.allclose(report.residual_ha, final - request) and np.allclose(report.requested_ha, request)
+        assert (report.met == (np.abs(final - request) <= report.tolerance_ha + 1e-6)).all() and diagnostics[0]['status'] == 'ok'
+
+
+def test_working_hectare_margins_left_unequal_by_the_stock_cap_are_labelled_not_refused():
+    lulc = np.repeat([1, 2, 3, 4], 4).reshape(4, 4)
+    ha = np.where(lulc == 1, .65, 1.0)
+    layers = layers_allowing(lulc, 4)
+    projected, report, diagnostics = allocate_with([-3.0, 0, 1.5, 1.5], lulc, layers, 'historical_repaired', np.ones((4, 4)), ha=ha)
+    record = diagnostics[0]
+    assert record['working_loss_ha'][0] == pytest.approx(2.6) and record['requested_ha'][0] == -3.0
+    assert 'hectare fit not run' in record['hectare_fit_note'] and not record['status'].startswith('refused')
+
+
+def test_experimental_rules_are_repeatable_and_need_the_right_arguments(square):
+    lulc, layers = square
+    history = np.random.default_rng(2).random((4, 4))
+    first = allocate_with([4., 4., -5., -3.], lulc, layers, 'historical_repaired', history)
+    second = allocate_with([4., 4., -5., -3.], lulc, layers, 'historical_repaired', history)
+    assert np.array_equal(first[0], second[0]) and first[1].equals(second[1])
+    with pytest.raises(NameError):
+        allocate_with([4., 4., -5., -3.], lulc, layers, 'historical_repaired')
+    with pytest.raises(NameError):
+        allocate_with([4., 4., -5., -3.], lulc, layers, 'controlled_proportional_repaired', history)
+    with pytest.raises(NameError):
+        seals_utils.transition_prior(np.ones(2), np.ones(2), np.ones((2, 2), bool), -np.ones((2, 2)), .5)
+
+
+def assert_refusal_reported(report, request, status):
+    """Every class with a nonzero request is unmet with the refusal as its reason, however small the request. Zero requests stay met."""
+    nonzero = np.asarray(request) != 0
+    assert status.startswith('refused: ')
+    assert not report.met[nonzero].any() and (report.reason[nonzero] == status).all()
+    assert report.met[~nonzero].all() and (report.reason[~nonzero] == '').all()
+
+
+@pytest.mark.parametrize('rule', PRIOR_RULES)
+@pytest.mark.parametrize('forbidden, signed_ha', [([(1, 3), (1, 4)], [-1.0, -1.0, 1.0, 1.0]), ([(1, 3), (1, 4)], [-1.0, -2.0, 1.5, 1.5]),
+                                                ([(1, 3), (1, 4)], [-1.0, -1.0, 2.0, 0.0])])
+def test_a_refused_cell_reports_every_nonzero_request_unmet_even_within_one_cell(rule, forbidden, signed_ha):
+    # Class 1 may become nothing that gains, so the cell is refused. Every request is within the one-hectare tolerance of a cell.
+    lulc, layers = four_class_square(forbidden)
+    projected, report, diagnostics = allocate_with(signed_ha, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_repaired' else None)
+    assert np.array_equal(projected, lulc)
+    assert_refusal_reported(report, signed_ha, diagnostics[0]['status'])
+
+
+@pytest.mark.parametrize('rule', PRIOR_RULES)
+def test_a_count_infeasible_refusal_is_reported_when_requests_are_within_the_largest_cell(rule):
+    lulc, layers = four_class_square([(1, 3)])
+    ha = np.ones(lulc.shape)
+    ha[7, 7] = 2.0
+    request = [-1.5, -1.5, 1.5, 1.5]
+    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_repaired' else None, ha=ha)
+    assert diagnostics[0]['status'].startswith('refused: count margins infeasible')
+    assert np.array_equal(projected, lulc)
+    assert_refusal_reported(report, request, diagnostics[0]['status'])
+
+
+@pytest.mark.parametrize('rule', PRIOR_RULES)
+def test_a_refusal_in_a_later_pass_leaves_the_cell_unchanged_and_reported(rule):
+    # Pass 1 places 3 cells. The unequal areas then ask pass 2 for two cells out of class 2, which may become only class 1, which gains one.
+    lulc = np.array([[3, 1, 1, 4], [4, 2, 3, 1], [3, 1, 4, 4], [3, 1, 1, 2]])
+    ha = np.array([[3., 1, 1, 1], [2, 1, 3, 3], [3, 3, 1, 1], [1, 3, 3, 1]])
+    layers = layers_allowing(lulc, 4, [(2, 4), (1, 4), (2, 3)])
+    request = [1.25, -3.75, -2.25, 4.75]
+    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_repaired' else None, ha=ha)
+    passes = diagnostics[0]['passes']
+    assert len(passes) == 2 and passes[0]['placed_cells'] == 3
+    assert passes[1]['loss_cells'].tolist() == [0, 2, 1, 0] and passes[1]['gain_cells'].tolist() == [1, 0, 0, 2]
+    assert diagnostics[0]['status'].startswith('refused: count margins infeasible')
+    assert np.array_equal(projected, lulc)
+    assert_refusal_reported(report, request, diagnostics[0]['status'])
+
+
+def test_rounding_falls_back_to_unsnapped_values_when_snapping_leaves_no_completion():
+    exact = np.array([[.35, .35, .30], [.65, .65, .70]])
+    cells, status = seals_utils.round_to_margins(exact, [1, 2], [1, 1, 1], np.ones((2, 3), bool), snap_tolerance=.4)
+    assert status == 'unsnapped' and cells.tolist() == [[0, 1, 0], [1, 0, 1]]
+
+
+def test_hectare_margins_short_of_a_tight_cut_only_by_rounding_are_a_numerical_failure():
+    # Each class may only become its own partner, so row 0 must equal column 0. In floating point 0.1 + 0.2 misses 0.3 by one rounding step.
+    diagonal = np.array([[True, False], [False, True]])
+    rounded = seals_utils.support_feasibility(np.array([.1 + .2, 1.]), np.array([.3, 1.]), diagonal)
+    assert rounded['status'] == 'numerical failure' and rounded['forced_zero'] == []
+    assert seals_utils.support_feasibility(np.array([1., 1]), np.array([1.5, .5]), diagonal)['status'] == 'infeasible'
+    assert seals_utils.support_feasibility(np.array([3, 1], np.int64), np.array([2, 2], np.int64), diagonal)['status'] == 'infeasible'
+
+
+def test_a_rounding_shortfall_in_the_hectare_check_is_refused_as_a_numerical_failure():
+    lulc, layers = four_class_square([(1, 4), (2, 3)])
+    request = [-(.1 + .2), -1.0, .3, 1.0]
+    projected, report, diagnostics = allocate_with(request, lulc, layers, 'historical_repaired', np.ones((4, 4)))
+    assert diagnostics[0]['status'].startswith('refused: numerical failure in hectare support check')
+    assert np.array_equal(projected, lulc)
+    assert_refusal_reported(report, request, diagnostics[0]['status'])
+
+
+@pytest.mark.parametrize('loss_ha, gain_ha', [([-1.0, -1.0], [1.0, 1.0]), ([-2.0, 0.0], [1.0, 1.0])], ids=['two_donors', 'one_donor'])
+@pytest.mark.parametrize('relative_gap', [3e-10, -3e-10, 1.5e-10, -1.5e-10, 0.0])
+def test_hectare_totals_within_the_equal_total_tolerance_are_fitted_on_the_margins_the_support_check_judged(loss_ha, gain_ha, relative_gap):
+    # Gains exceed (or fall short of) losses by less than equal_total_tolerance but more than the fit tolerance per donor. Every pair is allowed.
+    lulc, layers = four_class_square()
+    request = loss_ha + [g * (1 + relative_gap) for g in gain_ha]
+    projected, report, diagnostics = allocate_with(request, lulc, layers, 'historical_repaired', np.ones((4, 4)))
+    record = diagnostics[0]
+    assert record['status'] == 'ok' and record['hectare_fit_iterations'] <= 2
+    assert record['hectare_fit_gain_ha'].sum() == pytest.approx(record['working_loss_ha'].sum(), rel=1e-15)
+    assert record['hectare_fit_gap_to_working_ha'] == pytest.approx(abs(record['working_gain_ha'].sum() - record['working_loss_ha'].sum()) / 2,
+                                                                     rel=1e-3, abs=1e-15)
+    assert np.array_equal(record['requested_ha'], np.array(request)) and np.array_equal(record['working_gain_ha'], np.maximum(request, 0))
+    assert report.met.all() and int((projected != lulc).sum()) == 2
+
+
+def test_a_whole_cell_imbalance_is_infeasible_at_any_total():
+    diagonal = np.array([[True, False], [False, True]])
+    for n in (10, 10 ** 9, 10 ** 12):
+        short = seals_utils.preferred_flows_from_prior(np.ones((2, 2)), np.array([n + 1, n], np.int64), np.array([n, n + 1], np.int64), diagonal,
+                                                       seals_utils.PRIOR_SHARE_NUMERICS)
+        assert short[0] is None and short[1]['status'].startswith('count margins infeasible') and 'short by 1' in short[1]['status']
+        unequal = seals_utils.preferred_flows_from_prior(np.ones((2, 2)), np.array([n, n], np.int64), np.array([n, n + 1], np.int64),
+                                                         np.ones((2, 2), bool), seals_utils.PRIOR_SHARE_NUMERICS)
+        assert unequal[0] is None and unequal[1]['status'].endswith('row and column totals differ')
+        balanced = seals_utils.preferred_flows_from_prior(np.ones((2, 2)), np.array([n + 1, n], np.int64), np.array([n, n + 1], np.int64),
+                                                          np.ones((2, 2), bool), seals_utils.PRIOR_SHARE_NUMERICS)
+        assert balanced[1]['status'] == 'ok' and balanced[0].sum(axis=1).tolist() == [n + 1, n] and balanced[0].sum(axis=0).tolist() == [n, n + 1]

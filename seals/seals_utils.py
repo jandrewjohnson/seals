@@ -3384,6 +3384,297 @@ def placeable_flows(loss_cells, gain_cells, preferred, group_donor, group_can_be
         raise NameError('The solver returned a split that is not in whole cells.')
     return np.round(flows).astype(np.int64).reshape(n, n), largest
 
+# Numerical settings for the prior-based from-to rules. Every value is an argument of the functions below; these are only the defaults.
+PRIOR_SHARE_NUMERICS = {
+    'alpha': 0.05,                       # weight of the proportional shares mixed into the historical shares
+    'fit_tolerance_counts': 1e-9,        # largest margin residual of the count fit, in cells
+    'fit_tolerance_normalized': 1e-10,   # largest margin residual of the hectare fit, as a share of the total
+    'max_iterations': 10000,             # row-then-column scalings before the fit is reported as not converged
+    'snap_tolerance': 1e-8,              # cells within this of a whole number are first treated as that whole number
+    'equal_total_tolerance': 1e-9,       # hectare totals within this share of each other are treated as equal for the hectare fit
+}
+
+def pair_support(donor, can_become, n_classes):
+    """Which class may give cells to which, from the groups of interchangeable cells.
+
+    Args:
+        donor (array): class position of each group.
+        can_become (array): (n_groups, n_classes) whether the group's cells may become the class.
+        n_classes (int): number of classes.
+
+    Returns:
+        array: (n_classes, n_classes) True where at least one cell of the row class may become the column class. The diagonal is False.
+    """
+    support = np.zeros((n_classes, n_classes), dtype=bool)
+    for g, i in enumerate(donor):
+        support[i] |= np.asarray(can_become[g], dtype=bool)
+    np.fill_diagonal(support, False)
+    return support
+
+def transition_prior(loss, gain, support, history=None, alpha=1.0):
+    """Preferred from-to amounts: each losing class split among the gaining classes it may become.
+
+    The proportional shares b split a donor's loss in proportion to the gains of the receivers it may become. The historical shares h split it in
+    proportion to the pooled gross historical transitions from that donor to those receivers, renormalized over them. A donor with no historical
+    transition to any of its current receivers takes h = b and is flagged. The prior is loss * (b + (1 - alpha) * (h - b)), which is
+    (1 - alpha) * h + alpha * b written so that alpha = 1, or h = b, gives b exactly. With history None, h = b for every donor.
+
+    Args:
+        loss (array): hectares (or cells) each class loses, 0 for a class that does not lose.
+        gain (array): hectares (or cells) each class gains.
+        support (array): (n_classes, n_classes) where the row class may become the column class (see pair_support).
+        history (array): (n_classes, n_classes) pooled gross historical transition hectares, row class to column class, never net of the reverse
+            flow. Only off-diagonal entries on the current support are used. None for the proportional prior.
+        alpha (float): weight of the proportional shares, in [0, 1].
+
+    Returns:
+        tuple: (n_classes, n_classes) prior, (n_classes,) True where a donor fell back to the proportional shares, (n_classes,) True where a losing
+            class has no receiver it may become.
+    """
+    loss, gain = np.asarray(loss, dtype=np.float64), np.asarray(gain, dtype=np.float64)
+    if not 0.0 <= alpha <= 1.0:
+        raise NameError('alpha must be between 0 and 1, not ' + str(alpha))
+    if history is not None:
+        history = np.asarray(history, dtype=np.float64)
+        if history.shape != support.shape or not np.all(np.isfinite(history)) or np.any(history < 0):
+            raise NameError('history must be a finite, non-negative (n_classes, n_classes) array of gross transitions.')
+    n = len(loss)
+    allowed = support & (loss[:, None] > 0) & (gain[None, :] > 0)
+    proportional, historical = np.zeros((n, n)), np.zeros((n, n))
+    fallback, unsupported = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
+    for i in np.flatnonzero(loss > 0):
+        receivers = allowed[i]
+        if not receivers.any():
+            unsupported[i] = True
+            continue
+        proportional[i, receivers] = gain[receivers] / gain[receivers].sum()
+        evidence = None if history is None else history[i, receivers]
+        if evidence is None or evidence.sum() <= 0:
+            historical[i] = proportional[i]
+            fallback[i] = history is not None
+        else:
+            historical[i, receivers] = evidence / evidence.sum()
+    prior = loss[:, None] * (proportional + (1.0 - alpha) * (historical - proportional))
+    return prior, fallback, unsupported
+
+def exact_max_flow(capacity, source, sink):
+    """Maximum flow by shortest augmenting paths, in exact arithmetic (int or Fraction capacities).
+
+    Args:
+        capacity (dict): {(from_node, to_node): capacity}.
+
+    Returns:
+        tuple: the flow value and {(from_node, to_node): flow}.
+    """
+    from collections import deque
+    residual, neighbours = dict(capacity), {}
+    for u, v in capacity:
+        residual.setdefault((v, u), 0)
+        neighbours.setdefault(u, set()).add(v)
+        neighbours.setdefault(v, set()).add(u)
+    value = 0
+    while True:
+        parent, queue = {source: None}, deque([source])
+        while queue and sink not in parent:
+            u = queue.popleft()
+            for v in sorted(neighbours.get(u, ()), key=str):
+                if v not in parent and residual[(u, v)] > 0:
+                    parent[v] = u
+                    queue.append(v)
+        if sink not in parent:
+            return value, {e: capacity[e] - residual[e] for e in capacity}
+        path, v = [], sink
+        while parent[v] is not None:
+            path.append((parent[v], v))
+            v = parent[v]
+        push = min(residual[e] for e in path)
+        for u, v in path:
+            residual[(u, v)] -= push
+            residual[(v, u)] += push
+        value += push
+
+def support_feasibility(row, column, support, equal_total_tolerance=PRIOR_SHARE_NUMERICS['equal_total_tolerance']):
+    """Whether the margins can be met on the support, and the largest flow each supported edge can carry, both decided exactly.
+
+    The margins are converted to exact fractions (a float is a fraction exactly), so no solver tolerance decides anything. Feasibility is a maximum
+    flow. An edge's largest flow is what a feasible flow already puts on it plus the most that can circulate back from its column to its row, down
+    edges that carry flow and up any supported edge. An edge whose largest flow is exactly zero is removed: no flow that meets the margins uses it.
+    Totals that differ by at most equal_total_tolerance of the larger are made equal by scaling the columns to the row total, and the change is
+    returned. Larger differences are infeasible. Where the largest flow falls short of the total by at most equal_total_tolerance of it, the margins
+    miss a cut the support makes tight only by rounding, and the status is 'numerical failure': nothing shows the margins cannot be met. Whole-cell
+    margins below 1 / equal_total_tolerance cells fall short by at least one cell, so they are never a numerical failure.
+
+    Args:
+        row (array): row margins (losses), non-negative.
+        column (array): column margins (gains), non-negative.
+        support (array): (n_rows, n_columns) where flow is permitted.
+
+    Returns:
+        dict: status ('feasible', 'infeasible' or 'numerical failure'), reduced_support (the support without edges that carry nothing),
+            forced_zero (list of (row, column) edges removed), largest_share ({edge: largest flow as a share of the total}), total_adjustment (row
+            total minus column total, before scaling), detail (str).
+    """
+    from fractions import Fraction
+    exact = lambda values: [Fraction(int(v)) if isinstance(v, (int, np.integer)) else Fraction(float(v)) for v in values]
+    row, column = exact(row), exact(column)
+    total, column_total = sum(row), sum(column)
+    result = {'status': 'feasible', 'reduced_support': np.zeros(support.shape, dtype=bool), 'forced_zero': [], 'largest_share': {},
+              'total_adjustment': 0.0, 'detail': ''}
+    if total == 0 and column_total == 0:
+        return dict(result, detail='zero total')
+    if column_total == 0 or abs(total - column_total) > Fraction(equal_total_tolerance) * max(total, column_total):
+        return dict(result, status='infeasible', detail='row and column totals differ')
+    result['total_adjustment'] = float(total - column_total)
+    column = [c * total / column_total for c in column]
+    edges = [(int(i), int(j)) for i, j in np.argwhere(support) if row[i] > 0 and column[j] > 0]
+    unbounded = 2 * total + 1
+    capacity = {('source', ('row', i)): row[i] for i in range(len(row)) if row[i] > 0}
+    capacity.update({(('column', j), 'sink'): column[j] for j in range(len(column)) if column[j] > 0})
+    capacity.update({(('row', i), ('column', j)): unbounded for i, j in edges})
+    value, flow = exact_max_flow(capacity, 'source', 'sink')
+    if value != total:
+        status = 'numerical failure' if total - value <= Fraction(equal_total_tolerance) * total else 'infeasible'
+        return dict(result, status=status, detail='no flow meets the margins on this support (short by %.6g)' % float(total - value))
+    used = {edge: flow[(('row', edge[0]), ('column', edge[1]))] for edge in edges}
+    for i, j in edges:
+        cycle = {(('column', k), ('row', r)): used[(r, k)] for r, k in edges if used[(r, k)] > 0 and (r, k) != (i, j)}
+        cycle.update({(('row', r), ('column', k)): unbounded for r, k in edges if (r, k) != (i, j)})
+        largest = used[(i, j)] + exact_max_flow(cycle, ('column', j), ('row', i))[0]
+        result['largest_share'][(i, j)] = float(largest / total)
+        if largest > 0:
+            result['reduced_support'][i, j] = True
+        else:
+            result['forced_zero'].append((i, j))
+    return result
+
+def fit_to_margins(prior, row, column, support, tolerance, max_iterations=PRIOR_SHARE_NUMERICS['max_iterations']):
+    """The matrix nearest the prior in generalized Kullback-Leibler divergence with these row and column sums, by row-then-column scaling.
+
+    The prior is restricted to the support and the margins are divided by their total while iterating, then the result is scaled back. Only the
+    prior's within-row and within-column ratios matter, so its row scale is not a weight. Pass a support from support_feasibility, without forced
+    zeros, or the scaling may only approach the margins.
+
+    Args:
+        prior (array): (n_rows, n_columns) non-negative prior.
+        row (array): row margins.
+        column (array): column margins, with the same total.
+        support (array): where flow is permitted.
+        tolerance (float): largest absolute margin residual accepted, in the margins' own units.
+        max_iterations (int): scalings before giving up.
+
+    Returns:
+        tuple: fitted matrix, iterations used, largest absolute margin residual, and whether it is within tolerance.
+    """
+    row, column = np.asarray(row, dtype=np.float64), np.asarray(column, dtype=np.float64)
+    total = row.sum()
+    fitted = np.where(support, np.asarray(prior, dtype=np.float64), 0.0)
+    if total == 0:
+        return np.zeros(fitted.shape), 0, 0.0, True
+    if fitted.sum() <= 0:
+        return np.zeros(fitted.shape), 0, float(max(row.max(), column.max())), False
+    fitted = fitted / fitted.sum()
+    row_share, column_share = row / total, column / total
+    residual = np.inf
+    for iteration in range(1, max_iterations + 1):
+        sums = fitted.sum(axis=1)
+        fitted = fitted * np.divide(row_share, sums, out=np.zeros_like(row_share), where=sums > 0)[:, None]
+        sums = fitted.sum(axis=0)
+        fitted = fitted * np.divide(column_share, sums, out=np.zeros_like(column_share), where=sums > 0)[None, :]
+        residual = max(np.abs(fitted.sum(axis=1) - row_share).max(), np.abs(fitted.sum(axis=0) - column_share).max()) * total
+        if residual <= tolerance:
+            return fitted * total, iteration, float(residual), True
+    return fitted * total, max_iterations, float(residual), False
+
+def can_complete_rounding(rows, columns, candidates, n_columns):
+    """Whether one more cell on some of the candidate pairs, at most one each, can make up exactly the rows and columns still owed."""
+    if rows.sum() != columns.sum() or np.any(rows < 0) or np.any(columns < 0):
+        return False
+    capacity = {('source', ('row', i)): int(r) for i, r in enumerate(rows) if r > 0}
+    capacity.update({(('column', j), 'sink'): int(c) for j, c in enumerate(columns) if c > 0})
+    capacity.update({(('row', p // n_columns), ('column', p % n_columns)): 1 for p in candidates})
+    return exact_max_flow(capacity, 'source', 'sink')[0] == int(rows.sum())
+
+def round_to_margins(exact, row, column, support, snap_tolerance=PRIOR_SHARE_NUMERICS['snap_tolerance']):
+    """Whole cells with exactly these row and column sums, each pair the floor or the ceiling of its exact value, zero off the support.
+
+    Floors come first. Each remaining cell goes up by one in the order: remainder rounded to 1e-9 (largest first), then the exact value at full
+    precision (largest first), then pair order (row by row). A cell goes up only if the rows and columns still owed can then be completed from the
+    cells after it, so the greedy never strands a row. Such a rounding always exists when the exact matrix has these margins. Values within
+    snap_tolerance of a whole number are first treated as that number. If that leaves no completion, the unsnapped values are used.
+
+    Args:
+        exact (array): (n_rows, n_columns) non-negative values with row sums row and column sums column, up to rounding error.
+        row (array): whole-number row sums.
+        column (array): whole-number column sums.
+        support (array): where cells are permitted.
+
+    Returns:
+        tuple: (n_rows, n_columns) whole cells or None, and a status: 'snapped', 'unsnapped' or 'numerical failure'.
+    """
+    row, column = np.asarray(row, dtype=np.int64), np.asarray(column, dtype=np.int64)
+    exact = np.where(support, np.maximum(np.asarray(exact, dtype=np.float64), 0.0), 0.0)
+    n_columns = exact.shape[1]
+
+    def attempt(values):
+        floors = np.floor(values).astype(np.int64)
+        remainder = values - floors
+        rows, columns = row - floors.sum(axis=1), column - floors.sum(axis=0)
+        rounded = np.round(remainder, 9).ravel()
+        candidates = sorted((p for p in range(values.size) if support.flat[p] and remainder.flat[p] > 0),
+                            key=lambda p: (-rounded[p], -values.flat[p], p))
+        if not can_complete_rounding(rows, columns, candidates, n_columns):
+            return None
+        for k, p in enumerate(candidates):
+            i, j = divmod(p, n_columns)
+            if rows[i] > 0 and columns[j] > 0:
+                rows[i] -= 1
+                columns[j] -= 1
+                if can_complete_rounding(rows, columns, candidates[k + 1:], n_columns):
+                    floors[i, j] += 1
+                else:
+                    rows[i] += 1
+                    columns[j] += 1
+        if rows.any() or columns.any():
+            return None
+        return floors
+
+    nearest = np.round(exact)
+    for status, values in (('snapped', np.where(np.abs(exact - nearest) <= snap_tolerance, nearest, exact)), ('unsnapped', exact)):
+        cells = attempt(values)
+        if cells is not None:
+            within = (cells >= np.floor(values)) & (cells <= np.ceil(values))
+            if (cells.sum(axis=1) == row).all() and (cells.sum(axis=0) == column).all() and within.all() and not cells[~support].any():
+                return cells, status
+    return None, 'numerical failure'
+
+def preferred_flows_from_prior(prior, loss_cells, gain_cells, support, numerics):
+    """Whole-cell from-to counts for one pass of the prior-based rules: support check, count fit of the prior, controlled rounding.
+
+    Returns:
+        tuple: (n_classes, n_classes) whole cells or None, and a dict with status ('ok' or the reason it failed) and what was found.
+    """
+    n = len(loss_cells)
+    info = {'status': 'ok', 'forced_zero_counts': [], 'fit_iterations_counts': 0, 'fit_residual_counts': 0.0, 'rounding': ''}
+    if loss_cells.sum() == 0:
+        return np.zeros((n, n), dtype=np.int64), info
+    # Whole-cell margins must balance exactly: at a billion cells a one-cell imbalance is within any relative tolerance but is still a cell.
+    feasibility = support_feasibility(loss_cells, gain_cells, support, equal_total_tolerance=0)
+    info['forced_zero_counts'] = feasibility['forced_zero']
+    if feasibility['status'] != 'feasible':
+        info['status'] = 'count margins infeasible on pair support: ' + feasibility['detail']
+        return None, info
+    fitted, iterations, residual, converged = fit_to_margins(prior, loss_cells, gain_cells, feasibility['reduced_support'],
+                                                             numerics['fit_tolerance_counts'], numerics['max_iterations'])
+    info.update({'fit_iterations_counts': iterations, 'fit_residual_counts': residual})
+    if not converged:
+        info['status'] = 'numerical failure: count fit did not converge (residual %.3g cells after %d iterations)' % (residual, iterations)
+        return None, info
+    cells, rounding = round_to_margins(fitted, loss_cells, gain_cells, feasibility['reduced_support'], numerics['snap_tolerance'])
+    info['rounding'] = rounding
+    if cells is None:
+        info['status'] = 'numerical failure: no floor-or-ceiling rounding found'
+    return cells, info
+
 def suitability_scores(layers_3d, coefficients, layer_types):
     """The scores both allocation kernels rank by: additive layers summed (type 2), then multiplicative layers applied (type 1)."""
     if not np.isin(layer_types, (1, 2)).all():
@@ -3440,9 +3731,20 @@ def find_impossible_requests(request, tolerance, donor, can_become, group_ha):
     together = linprog(np.zeros(len(pairs)), A_ub=np.vstack([limits, -moved]), b_ub=np.concatenate([bounds, 1e-6 - needed]), method='highs')
     return alone, together.status == 2
 
+PRIOR_FROM_TO_RULES = ('controlled_proportional_repaired', 'historical_repaired')
+
 def place_net_change_in_cell(request, start, layers, coefficients, layer_types, valid, class_ids, area, donor, can_become, group_of_cell, from_to_rule,
-                             max_passes):
+                             max_passes, history=None, numerics=None, diagnostics=None):
     """Place one coarse cell's net request for allocate_net_change.
+
+    For the prior-based rules the from-to split of each pass comes from preferred_flows_from_prior, then placeable_flows. If a losing class has no
+    receiver it may become, the hectare or count margins cannot be met on the pair support, or a numerical step fails, the cell is left unchanged and
+    diagnostics['status'] says why. Nothing falls back to another rule.
+
+    Args:
+        history (array): pooled gross historical transitions for 'historical_repaired', else None.
+        numerics (dict): settings as in PRIOR_SHARE_NUMERICS, for the prior-based rules.
+        diagnostics (dict): filled with the working margins, the status and one record per pass, if given.
 
     Returns:
         tuple: the map, and whether the split asked for cells that could not be placed.
@@ -3460,17 +3762,66 @@ def place_net_change_in_cell(request, start, layers, coefficients, layer_types, 
         loss, gain = loss * total / loss.sum(), gain * total / gain.sum()
     target = gain - loss
     best, best_error, best_short, seen = start, np.abs(target).max(initial=0.0), False, set()
+    record = diagnostics if diagnostics is not None else {}
+    record.update({'status': 'ok', 'requested_ha': np.array(request, dtype=np.float64), 'working_loss_ha': loss.copy(), 'working_gain_ha': gain.copy(),
+                   'passes': []})
     if not (loss.any() and gain.any()):
         return best, best_short
     group_sizes = np.bincount(group_of_cell[group_of_cell >= 0], minlength=len(donor))
+    prior = support = None
+    if from_to_rule in PRIOR_FROM_TO_RULES:
+        support = pair_support(donor, can_become, n)
+        historical = from_to_rule == 'historical_repaired'
+        prior, fallback, unsupported = transition_prior(loss, gain, support, history if historical else None, numerics['alpha'] if historical else 1.0)
+        record.update({'pair_support': support, 'prior_ha': prior, 'history_fallback_classes': [int(class_ids[k]) for k in np.flatnonzero(fallback)]})
+        if unsupported.any():
+            record['status'] = 'refused: positive donor with no permissible recipient, classes ' + str([int(class_ids[k]) for k in np.flatnonzero(unsupported)])
+            return start, False
+        if abs(loss.sum() - gain.sum()) <= numerics['equal_total_tolerance'] * max(loss.sum(), gain.sum()):
+            feasibility = support_feasibility(loss, gain, support, numerics['equal_total_tolerance'])
+            record.update({'forced_zero_ha': feasibility['forced_zero'], 'largest_share_ha': feasibility['largest_share'],
+                           'hectare_total_adjustment_ha': feasibility['total_adjustment']})
+            if feasibility['status'] != 'feasible':
+                kind = 'hectare margins infeasible on pair support' if feasibility['status'] == 'infeasible' else 'numerical failure in hectare support check'
+                record['status'] = 'refused: ' + kind + ': ' + feasibility['detail']
+                return start, False
+            # The fit targets the margins the support check judged: the gains scaled to the loss total, a change within equal_total_tolerance.
+            # The working and requested hectares are not changed, and the fit's gap to the unscaled working margins is recorded beside it.
+            fit_gain = gain * (loss.sum() / gain.sum())
+            fitted, iterations, residual, converged = fit_to_margins(prior, loss, fit_gain, feasibility['reduced_support'],
+                                                                     numerics['fit_tolerance_normalized'] * loss.sum(), numerics['max_iterations'])
+            gap = max(np.abs(fitted.sum(axis=1) - loss).max(), np.abs(fitted.sum(axis=0) - gain).max())
+            record.update({'hectare_fit': fitted, 'hectare_fit_iterations': iterations, 'hectare_fit_residual_ha': residual, 'hectare_fit_gain_ha': fit_gain,
+                           'hectare_fit_gap_to_working_ha': float(gap)})
+            if not converged:
+                record['status'] = 'refused: numerical failure: hectare fit did not converge (residual %.3g ha after %d iterations)' % (residual, iterations)
+                return start, False
+        else:
+            # Unequal only within one cell's area, which the inherited rule leaves as it is. The hectare fit is a diagnostic, so it is not run.
+            record['hectare_fit_note'] = 'working hectare margins differ by %.6g ha after the inherited stock cap, within tolerance; hectare fit not run' % (
+                loss.sum() - gain.sum())
     donor_ha, receiver_ha = np.full(n, area[valid == 1].mean()), np.full(n, area[valid == 1].mean())
     for _ in range(max_passes):
         loss_exact, gain_exact = loss / donor_ha, gain / receiver_ha
         loss_cells = np.minimum(apportion_whole_cells(loss_exact, int(round((loss_exact.sum() + gain_exact.sum()) / 2))), stock_cells)
         gain_cells = apportion_whole_cells(gain_exact, int(loss_cells.sum()))
-        flows = split_losses_among_gains(loss_cells, gain_cells)
-        if from_to_rule == 'proportional_repaired':
-            flows, _ = placeable_flows(loss_cells, gain_cells, flows, donor, can_become, group_sizes)
+        step = {'loss_cells': loss_cells, 'gain_cells': gain_cells}
+        if prior is None:
+            flows = split_losses_among_gains(loss_cells, gain_cells)
+            step['preferred'] = flows
+            if from_to_rule == 'proportional_repaired':
+                flows, step['largest_placeable'] = placeable_flows(loss_cells, gain_cells, flows, donor, can_become, group_sizes)
+        else:
+            preferred, info = preferred_flows_from_prior(prior, loss_cells, gain_cells, support, numerics)
+            step.update(info)
+            if preferred is None:
+                record['passes'].append(step)
+                record['status'] = 'refused: ' + info['status']
+                return start, False
+            step['preferred'] = preferred
+            flows, step['largest_placeable'] = placeable_flows(loss_cells, gain_cells, preferred, donor, can_become, group_sizes)
+        step['flows'] = flows
+        record['passes'].append(step)
         if flows.tobytes() in seen:
             break
         seen.add(flows.tobytes())
@@ -3478,8 +3829,10 @@ def place_net_change_in_cell(request, start, layers, coefficients, layer_types, 
             flows[None, None].astype(np.float64), start, layers, coefficients, layer_types, valid, class_ids, area, '', 0.0, '')
         change = np.array([area[result == i].sum() for i in class_ids]) - initial
         error = np.abs(change - target).max()
+        step.update({'placed_cells': int((result != start).sum()), 'change_ha': change})
         if error < best_error or best is start:
             best, best_error, best_short = result, error, bool((result != start).sum() < loss_cells.sum())
+            record['best_pass'] = len(record['passes']) - 1
         if error <= tolerance:
             break
         changed = result != start
@@ -3492,7 +3845,8 @@ def place_net_change_in_cell(request, start, layers, coefficients, layer_types, 
             donor_ha[k] = area[given if given.any() else changed].mean()
     return best, best_short
 
-def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, valid_mask, class_ids, ha, from_to_rule, max_passes=15):
+def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, valid_mask, class_ids, ha, from_to_rule, max_passes=15, history_ha=None,
+                        numerics=None, diagnostics=None):
     """Place net gains and net losses together, so each class ends every coarse cell at its area plus its request, and report what cannot be met.
 
     The request says what each class gains or loses, not which class takes from which. from_to_rule supplies that. Cells are then chosen by
@@ -3505,6 +3859,13 @@ def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, v
         'proportional': every gaining class takes from every losing class in proportion to its request.
         'proportional_repaired': the same, changed as little as needed where the split, but not the totals, could not be placed. When several changes
             are equally small, the solver picks one, so renaming the classes can change it.
+        'controlled_proportional_repaired' (experimental): the proportional shares, restricted to the pairs the cells allow, fitted to each pass's
+            whole-cell totals (fit_to_margins), rounded with every pair at the floor or ceiling of its share (round_to_margins), then repaired as
+            above. It differs from 'proportional_repaired' only in how the split is rounded and in respecting pair support before the repair.
+        'historical_repaired' (experimental): as 'controlled_proportional_repaired', with each donor's shares taken from history_ha mixed with the
+            proportional shares by numerics['alpha'] (transition_prior). With alpha = 1, or no history for a donor, it equals the line above.
+        The two experimental rules refuse a coarse cell, leaving it unchanged with reason 'refused: ...', where a losing class has no receiver it may
+        become, the margins cannot be met on the pairs the cells allow, or a numerical step fails.
 
     Args:
         signed_ha (array): (n_classes, coarse rows, coarse cols) net hectares, gains positive.
@@ -3515,16 +3876,23 @@ def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, v
         valid_mask (array): 1 where a cell may change. Protected land is 0 and gives nothing.
         class_ids (array): ids of the classes in the coefficients' order.
         ha (array): (rows, cols) hectares of each cell.
+        history_ha (array): (n_classes, n_classes) pooled gross historical transition hectares, row class to column class, for 'historical_repaired'.
+        numerics (dict): overrides of PRIOR_SHARE_NUMERICS for the experimental rules.
+        diagnostics (list): if given, one dict per coarse cell is appended with its row, column and what place_net_change_in_cell recorded.
 
     Returns:
         tuple: the map, and a DataFrame with one row per coarse cell and class. tolerance_ha is the coarse cell's largest valid cell. reason is given where a
             class is not met. Shown to be impossible for any whole-cell net allocation with these scores and this mask: 'loss exceeds the land that may
             change', 'impossible with these scores and requests' (the class itself), 'impossible together with the other requests'. The request's own
             fault: 'request does not balance' (the classes on the larger side). Otherwise the procedure missed it and nothing shows that it is impossible:
-            'not placed by this split, not shown impossible' or 'whole cells, not shown impossible'.
+            'not placed by this split, not shown impossible' or 'whole cells, not shown impossible'. In a coarse cell an experimental rule refused,
+            every class with a nonzero request is not met, however small the request, and its reason is the refusal.
     """
-    if from_to_rule not in ('proportional', 'proportional_repaired'):
-        raise NameError('from_to_rule must be proportional or proportional_repaired, not ' + str(from_to_rule))
+    if from_to_rule not in ('proportional', 'proportional_repaired') + PRIOR_FROM_TO_RULES:
+        raise NameError('from_to_rule must be proportional, proportional_repaired, ' + ', '.join(PRIOR_FROM_TO_RULES) + ', not ' + str(from_to_rule))
+    if (from_to_rule == 'historical_repaired') != (history_ha is not None):
+        raise NameError('history_ha is required by historical_repaired and used by no other rule.')
+    numerics = dict(PRIOR_SHARE_NUMERICS, **(numerics or {}))
     class_ids, layer_types = np.asarray(class_ids, dtype=np.int64), np.asarray(layer_types, dtype=np.int64)
     lulc, valid_mask = np.asarray(lulc, dtype=np.int64), np.asarray(valid_mask, dtype=np.int64)
     layers_3d, coefficients = np.asarray(layers_3d, dtype=np.float64), np.ascontiguousarray(coefficients, dtype=np.float64)
@@ -3544,14 +3912,21 @@ def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, v
         blocks = (slice(None),) + block
         start, valid, area, request = [np.ascontiguousarray(a) for a in (lulc[block], valid_mask[block], ha[block], signed_ha[:, r, c])]
         donor, can_become, group_of_cell = group_cells_by_donor_and_eligibility(start, valid, class_ids, eligible[blocks])
+        record = {}
         result, short = place_net_change_in_cell(request, start, np.ascontiguousarray(layers_3d[blocks]), coefficients, layer_types, valid, class_ids, area,
-                                                 donor, can_become, group_of_cell, from_to_rule, max_passes)
+                                                 donor, can_become, group_of_cell, from_to_rule, max_passes, history_ha, numerics, record)
+        if diagnostics is not None:
+            diagnostics.append(dict(record, coarse_row=r, coarse_col=c))
         projected[block] = result
         tolerance = float(area[valid == 1].max(initial=0.0))
         initial, final = [np.array([area[a == i].sum() for i in class_ids]) for a in (start, result)]
         met = np.abs(final - initial - request) <= tolerance + 1e-6
         reasons = [''] * n
-        if not met.all():
+        if record['status'] != 'ok':
+            # A refused cell is left unchanged, so a request within one cell would otherwise look met.
+            met &= request == 0
+            reasons = [record['status'] if request[k] != 0 else '' for k in range(n)]
+        elif not met.all():
             group_ha = np.array([area[group_of_cell == g].sum() for g in range(len(donor))])
             stock = np.array([area[(start == i) & (valid == 1)].sum() for i in class_ids])
             alone, together = find_impossible_requests(request, tolerance, donor, can_become, group_ha)
