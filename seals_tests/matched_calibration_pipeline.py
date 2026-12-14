@@ -169,6 +169,9 @@ def make_project(root, paths, methods=('',), attribute_method=None, **settings):
     from seals import seals_initialize_project
     p = hb.ProjectFlow(project_dir=os.path.join(root, 'project'), run_mode='check')
     p.run_in_parallel = 0
+    # An empty base data folder: a machine's real base data may hold key_base_year convolutions, which lulc_convolutions
+    # would then find and not generate here.
+    p.base_data_dir = os.path.join(root, 'base_data')
     build_task_tree(p)
     scenarios_path = write_scenarios_csv(os.path.join(root, 'scenarios.csv'), paths, methods)
     hb.initialize_scenarios(p, scenarios_path)
