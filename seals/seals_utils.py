@@ -860,19 +860,6 @@ def read_historical_transitions(path, class_ids, class_labels, baseline_year, wh
     _HISTORICAL_TRANSITIONS_CACHE[key] = (matrix, info)
     return matrix.copy(), dict(info)
 
-def check_calibration_allocation_method(p):
-    """Refuse any calibration_allocation_method other than blank or change_matrix.
-
-    This version of SEALS always calibrates on the change matrix. Projection-matched calibration is a separate change that is not in this
-    version, and a value asking for it must not fall back to change_matrix without a word."""
-    values = list(p.scenarios_df['calibration_allocation_method']) if 'calibration_allocation_method' in p.scenarios_df.columns else []
-    values.append(getattr(p, 'calibration_allocation_method', None))
-    for value in values:
-        if not _is_blank_option(value) and str(value).strip() != 'change_matrix':
-            raise NameError('calibration_allocation_method ' + repr(value) + ' is not available in this version of SEALS, which calibrates only '
-                            'on the change matrix (change_matrix, or blank). Projection-matched calibration is not included, and SEALS does not '
-                            'replace it with change_matrix silently.')
-
 def allocation_provenance(options, history_info=None):
     """The settings that decide what an allocation writes, as stored in allocation_provenance.json and compared before any map is reused.
 
@@ -966,8 +953,7 @@ def check_scenario_allocation_options(p):
 
     A historical_controlled row's history file is found locally (never downloaded) and validated against the changing classes of that row's
     own correspondence files and against its baseline row's base year. Two projection rows that write the same scenario directory must have
-    the same allocation settings. calibration_allocation_method may only be blank or change_matrix."""
-    check_calibration_allocation_method(p)
+    the same allocation settings."""
     if scenarios_name_a_history_file(p.scenarios_df) and getattr(p, 'history_paths_checked_for', None) != p.scenario_definitions_path:
         raise NameError(str(p.scenario_definitions_path) + ' names a history file but was loaded with hb.initialize_scenarios, which resolves '
                         'row 0\'s paths with p.get_path and may download a missing one. Load it with '
@@ -4364,3 +4350,379 @@ def load_static_regressor(path, block_list, layer_type, normalize):
             normalized[~invalid] = np.nan_to_num(hb.normalize_array(array[~invalid]), nan=0.0)
         array = normalized
     return fill_regressor_ndv(array, invalid, layer_type)
+
+CALIBRATION_ALLOCATION_METHODS = ('change_matrix', 'projection')
+
+def _is_blank(value):
+    """True for None, NaN, '' and 'nan': a definitions cell that carries no setting."""
+    return value is None or (isinstance(value, float) and np.isnan(value)) or str(value).strip() in ('', 'nan')
+
+def _check_calibration_allocation_method(value, source):
+    if value not in CALIBRATION_ALLOCATION_METHODS:
+        raise NameError('calibration_allocation_method must be one of ' + str(CALIBRATION_ALLOCATION_METHODS) + ' or blank; '
+                        + source + ' gives ' + repr(value))
+
+def resolve_calibration_allocation_method(p):
+    """Resolve the calibration allocation method of this project root: blank or absent means the default 'change_matrix'.
+
+    'change_matrix' fits coefficients with the gross-transition allocator seals_allocation_from_change_matrix (the
+    calibration SEALS has always used). 'projection' fits them with the allocator projection uses, Cython calibrate ->
+    seals_allocation_gridded_input, on observed net hectare requests. Develop has one projection allocator; if p carries an
+    allocation_method other than blank or 'gridded', projection-matched calibration refuses rather than falling back.
+
+    One project root holds one fit: calibration tiles are stored under intermediate/calibration/<tile>/ with no scenario
+    label. The setting may come from a calibration_allocation_method column of the scenarios CSV (blank cells carry no
+    setting; two different non-blank values raise) or from p.calibration_allocation_method set before the first call. The
+    first resolution is stored on p.calibration_allocation_method_resolved and wins from then on, so the per-row
+    re-hydration in scenario loops (lulc_binaries and others) cannot switch the method midway; a CSV or attribute that
+    later disagrees with it raises.
+
+    Returns:
+        str: the resolved method, also written back to p.calibration_allocation_method.
+
+    Raises:
+        NameError: on an unknown value, conflicting sources, or 'projection' with a non-gridded allocator.
+    """
+    csv_values = []
+    scenarios_df = getattr(p, 'scenarios_df', None)
+    if scenarios_df is not None and 'calibration_allocation_method' in getattr(scenarios_df, 'columns', []):
+        csv_values = sorted({str(v).strip() for v in scenarios_df['calibration_allocation_method'] if not _is_blank(v)})
+        for v in csv_values:
+            _check_calibration_allocation_method(v, 'the scenarios CSV')
+        if len(csv_values) > 1:
+            raise NameError('The scenarios CSV sets calibration_allocation_method to ' + ' and '.join(csv_values) + ' on different rows. '
+                            'A project root holds one calibration fit; use one value (or blank) on every row.')
+    resolved = getattr(p, 'calibration_allocation_method_resolved', None)
+    if resolved is None:
+        attribute = getattr(p, 'calibration_allocation_method', None)
+        attribute = None if _is_blank(attribute) else str(attribute).strip()
+        if attribute is not None:
+            _check_calibration_allocation_method(attribute, 'p.calibration_allocation_method')
+        if csv_values and attribute is not None and attribute != csv_values[0]:
+            raise NameError('p.calibration_allocation_method is ' + repr(attribute) + ' but the scenarios CSV says ' + repr(csv_values[0])
+                            + '. The scenarios CSV is authoritative for a column it has; set the value there.')
+        resolved = csv_values[0] if csv_values else (attribute or 'change_matrix')
+    elif csv_values and csv_values[0] != resolved:
+        raise NameError('calibration_allocation_method was resolved to ' + repr(resolved) + ' for this project root, but the scenarios CSV now says '
+                        + repr(csv_values[0]) + '. Use a fresh project root for a different fit.')
+    if resolved == 'projection':
+        allocator = getattr(p, 'allocation_method', None)
+        if allocator is not None and str(allocator).strip() not in ('', 'gridded', 'nan'):
+            raise NameError('Projection-matched calibration supports only the gridded projection allocator; allocation_method is '
+                            + repr(allocator) + '. No fallback is made.')
+    p.calibration_allocation_method_resolved = resolved
+    p.calibration_allocation_method = resolved
+    return resolved
+
+def lulc_derived_regressor_path(p, kind, class_label, year, sigma=None):
+    """Path of a land-cover-derived regressor for one year, as local_data_regressors_starting_values writes it.
+
+    Args:
+        kind (str): 'presence_constraint' or 'presence' (class binaries) or 'gaussian' (class convolution).
+        class_label (str): the class label in p.all_class_labels.
+        year (int): the land-cover year the product is derived from.
+        sigma (int): convolution sigma, for 'gaussian' only.
+    """
+    base = os.path.join(p.fine_processed_inputs_dir, 'lulc', p.lulc_src_label, p.lulc_simplification_label)
+    stem = p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + str(year) + '_' + str(class_label)
+    if kind in ('presence_constraint', 'presence'):
+        return os.path.join(base, 'binaries', str(year), 'binary_' + stem + '.tif')
+    if kind == 'gaussian':
+        return os.path.join(base, 'convolutions', str(year), 'convolution_' + stem + '_gaussian_' + str(sigma) + '.tif')
+    raise NameError('Unknown land-cover-derived regressor kind ' + repr(kind))
+
+def date_lulc_derived_regressors(p, spatial_regressors_df, year):
+    """Re-point the land-cover-derived regressor rows of a coefficient table to their products for one year.
+
+    A row named '<class>_presence_constraint', '<class>_presence' or '<class>_gaussian_<sigma>' must list exactly the path
+    local_data_regressors_starting_values writes for p.key_base_year; it is replaced by the same product for year, which
+    must exist. Any other row is a static regressor and keeps its listed path. Nothing is redated by string replacement.
+
+    Returns:
+        tuple: (copy of the table with dated data_location, list of per-row provenance dicts)
+
+    Raises:
+        NameError: if a land-cover-derived row lists a path that is not the builder's, or its product for year is missing.
+    """
+    df = spatial_regressors_df.copy()
+    records = []
+    patterns = {}
+    for label in p.all_class_labels:
+        patterns[str(label) + '_presence_constraint'] = ('presence_constraint', label, None)
+        patterns[str(label) + '_presence'] = ('presence', label, None)
+        for sigma in p.gaussian_sigmas_to_test:
+            patterns[str(label) + '_gaussian_' + str(sigma)] = ('gaussian', label, sigma)
+    for i, row in df.iterrows():
+        name, listed = str(row['spatial_regressor_name']), str(row['data_location'])
+        if name in patterns:
+            kind, label, sigma = patterns[name]
+            expected = lulc_derived_regressor_path(p, kind, label, p.key_base_year, sigma)
+            if os.path.normpath(listed) != os.path.normpath(expected):
+                raise NameError('Cannot date regressor ' + name + ': it lists ' + listed + ', not the builder path ' + expected
+                                + ' for key_base_year ' + str(p.key_base_year) + '. Projection-matched calibration will not guess its year.')
+            dated = lulc_derived_regressor_path(p, kind, label, year, sigma)
+            if not hb.path_exists(dated):
+                raise NameError('Regressor ' + name + ' has no ' + str(year) + ' product at ' + dated + '. Generate it; nothing is redated.')
+            df.at[i, 'data_location'] = dated
+            records.append({'spatial_regressor_name': name, 'kind': kind, 'year': int(year), 'listed': listed, 'used': dated})
+        else:
+            records.append({'spatial_regressor_name': name, 'kind': 'static', 'year': 'static, undated', 'listed': listed, 'used': listed})
+    return df, records
+
+def observed_net_requests_ha(start_lulc, end_lulc, hectares_per_fine_cell, valid_mask, class_indices, aspect_ratio):
+    """Signed net hectare change per class and coarse cell between two observed maps, from per-pixel areas.
+
+    request[k, R, C] = sum of ha over valid pixels in coarse cell (R, C) with end == class k, minus the same with start ==
+    class k. Losses stay negative; nothing is balanced, shrunk or substituted.
+
+    Args:
+        start_lulc, end_lulc (ndarray): fine class maps of one block.
+        hectares_per_fine_cell (ndarray): area of each fine pixel (ha).
+        valid_mask (ndarray): 1 where both maps are observed.
+        class_indices (list): classes to report, in output order.
+        aspect_ratio (int): fine pixels per coarse cell edge.
+
+    Returns:
+        tuple: (requests array [n_classes, n_coarse_rows, n_coarse_cols], start ha array, end ha array), same shape.
+    """
+    n_r, n_c = start_lulc.shape[0] // aspect_ratio, start_lulc.shape[1] // aspect_ratio
+    shape = (len(class_indices), n_r, n_c)
+    start_ha, end_ha = np.zeros(shape), np.zeros(shape)
+    area = np.where(valid_mask == 1, hectares_per_fine_cell, 0.0).astype(np.float64)
+    for i, k in enumerate(class_indices):
+        for name, lulc, out in (('start', start_lulc, start_ha), ('end', end_lulc, end_ha)):
+            a = np.where(lulc == k, area, 0.0)
+            out[i] = a[:n_r * aspect_ratio, :n_c * aspect_ratio].reshape(n_r, aspect_ratio, n_c, aspect_ratio).sum(axis=(1, 3))
+    return end_ha - start_ha, start_ha, end_ha
+
+def file_identity(path):
+    """Cheap identity of an input file for stale-cache checks: absolute path, size and modification time.
+
+    Rasters can be many GB and the check runs once per tile, so they are not hashed; a regenerated or replaced file
+    changes its modification time and is treated as different.
+    """
+    if path is None or _is_blank(path):
+        return None
+    path = os.path.abspath(str(path))
+    if not os.path.exists(path):
+        return {'path': path, 'missing': True}
+    stat = os.stat(path)
+    return {'path': path, 'size': int(stat.st_size), 'mtime_ns': int(stat.st_mtime_ns)}
+
+def warm_start_md5(p):
+    """md5 of p.warm_start_coefficients_path when it is set and exists, else None."""
+    path = getattr(p, 'warm_start_coefficients_path', None)
+    if path is None or _is_blank(path) or not hb.path_exists(path):
+        return None
+    return hb.hash_file_path(path, 'md5')
+
+def apply_warm_start_coefficients(p, coefficients_by_name_df):
+    """Seed a tile's starting coefficients from p.warm_start_coefficients_path, if set (brazil_net_zero warm start).
+
+    Rows are matched by calibration_block_index ('<tile>_<res>_<res>') and spatial_regressor_name; only class_* columns
+    present in both tables are replaced. With the attribute unset or missing the table is returned unchanged.
+
+    Args:
+        coefficients_by_name_df (DataFrame): starting coefficients indexed by spatial_regressor_name; changed in place.
+    """
+    warm_start_path = getattr(p, 'warm_start_coefficients_path', None)
+    if warm_start_path and hb.path_exists(warm_start_path):
+        tile = os.path.basename(os.path.dirname(p.cur_dir))
+        block = tile + '_' + str(int(p.processing_resolution)) + '_' + str(int(p.processing_resolution))
+        warm_df = pd.read_csv(warm_start_path)
+        warm_df = warm_df[warm_df['calibration_block_index'].astype(str) == block].drop_duplicates('spatial_regressor_name')
+        if len(warm_df):
+            warm_df = warm_df.set_index('spatial_regressor_name')
+            class_columns = [c for c in coefficients_by_name_df.columns if str(c).startswith('class_')]
+            for name in coefficients_by_name_df.index:
+                if name in warm_df.index:
+                    for column in class_columns:
+                        if column in warm_df.columns:
+                            coefficients_by_name_df.loc[name, column] = warm_df.loc[name, column]
+            hb.log('WARM-START: seeded tile ' + tile + ' from global coeffs (block ' + block + ')')
+        else:
+            hb.log('WARM-START: no global coeffs for block ' + block + '; using default prior')
+    return coefficients_by_name_df
+
+def calibration_settings(p):
+    """The settings and inputs that decide a calibration tile's coefficients; a stored tile is reused only if they match.
+
+    Returns:
+        dict: JSON-serialisable settings.
+    """
+    method = resolve_calibration_allocation_method(p)
+    starting_df = pd.read_csv(p.local_data_regressors_starting_values_path)
+    settings = {'calibration_allocation_method': method,
+                'allocator': 'seals_allocation_gridded_input' if method == 'projection' else 'seals_allocation_from_change_matrix',
+                'training_start_year': int(p.training_start_year), 'training_end_year': int(p.training_end_year),
+                'num_generations': int(p.num_generations), 'loss_function_sigma': 7.0,
+                'objective': 'total_change / (overall_similarity_score + 1), maximised',
+                'starting_coefficients_md5': hb.hash_file_path(p.local_data_regressors_starting_values_path, 'md5'),
+                'warm_start_md5': warm_start_md5(p),
+                'lulc_start': file_identity(p.lulc_simplified_paths[p.training_start_year]),
+                'lulc_end': file_identity(p.lulc_simplified_paths[p.training_end_year])}
+    if method == 'projection':
+        _, records = date_lulc_derived_regressors(p, starting_df, p.training_start_year)
+        settings['allow_contracting'] = int(p.allow_contracting)
+        settings['predictor_year'] = int(p.training_start_year)
+        settings['additional_protected_class_labels'] = sorted(resolve_additional_protected_class_labels(p))
+        settings['presence_constraints'] = 'apply_presence_constraints before the search, as prepare_allocation_coefficients'
+        settings['placement_mask'] = 'start != ndv; a cell observed at the start but not at the end is refused'
+        settings['request_hectares'] = 'per-pixel aoi_ha_per_cell_fine, signed net per changing class and coarse cell'
+        settings['hectares_per_fine_cell'] = file_identity(p.aoi_ha_per_cell_fine_path)
+        settings['predictors'] = {r['spatial_regressor_name']: file_identity(r['used']) for r in records}
+    else:
+        settings['predictor_year'] = 'as listed in the starting coefficient table'
+        settings['predictors'] = {str(n): file_identity(l) for n, l in zip(starting_df['spatial_regressor_name'], starting_df['data_location'])}
+    return settings
+
+def calibration_provenance_path(final_coefficients_path):
+    """The provenance sidecar written beside a tile's trained coefficients."""
+    return os.path.splitext(final_coefficients_path)[0] + '_provenance.json'
+
+def check_calibration_cache(p, final_coefficients_path):
+    """Decide whether a tile's stored coefficients may be reused under the current settings.
+
+    Returns:
+        bool: True if coefficients exist and match; False if there are none.
+
+    Raises:
+        NameError: if stored coefficients were made under different settings, or (under 'projection') carry no provenance.
+    """
+    if not hb.path_exists(final_coefficients_path):
+        return False
+    current = calibration_settings(p)
+    sidecar = calibration_provenance_path(final_coefficients_path)
+    if not hb.path_exists(sidecar):
+        if current['calibration_allocation_method'] == 'change_matrix':
+            return True  # Coefficients written before provenance existed are legacy change-matrix fits.
+        raise NameError('Stored coefficients ' + final_coefficients_path + ' have no provenance, so they cannot be reused for '
+                        "calibration_allocation_method 'projection'. Use a fresh project root.")
+    with open(sidecar) as f:
+        stored = json.load(f)['settings']
+    differing = sorted(k for k in set(stored) | set(current) if stored.get(k) != current.get(k))
+    if differing:
+        raise NameError('Stored coefficients ' + final_coefficients_path + ' were made under different calibration settings: '
+                        + ', '.join(k + ' stored ' + repr(stored.get(k)) + ' now ' + repr(current.get(k)) for k in differing)
+                        + '. Use a fresh project root; stale coefficients are not reused.')
+    return True
+
+def write_calibration_provenance(p, final_coefficients_path, extra=None):
+    """Write the provenance sidecar beside a tile's trained coefficients: settings plus method-specific records."""
+    record = {'settings': calibration_settings(p), 'coefficients_path': final_coefficients_path,
+              'starting_coefficients_path': p.local_data_regressors_starting_values_path,
+              'lulc_start_path': p.lulc_simplified_paths[p.training_start_year], 'lulc_end_path': p.lulc_simplified_paths[p.training_end_year]}
+    record.update(extra or {})
+    with open(calibration_provenance_path(final_coefficients_path), 'w') as f:
+        json.dump(record, f, indent=1, default=str)
+
+
+def combined_coefficients_provenance(p, tile_coefficient_paths):
+    """What a combined coefficient table is made of: the method, the protected classes it was constrained with, and the
+    md5 of every tile table it concatenates."""
+    return {'calibration_allocation_method': resolve_calibration_allocation_method(p),
+            'additional_protected_class_labels': sorted(resolve_additional_protected_class_labels(p)),
+            'tiles': {os.path.abspath(path): hb.hash_file_path(path, 'md5') for path in sorted(tile_coefficient_paths)}}
+
+def check_combined_coefficients_cache(p, combined_path, tile_coefficient_paths):
+    """Decide whether a stored combined coefficient table may be reused.
+
+    Returns:
+        bool: True if it exists and was built from exactly these tile tables under the same method and protection; False if
+        there is none.
+
+    Raises:
+        NameError: if it is stale, or (under 'projection') has no provenance.
+    """
+    if not hb.path_exists(combined_path):
+        return False
+    current = combined_coefficients_provenance(p, tile_coefficient_paths)
+    sidecar = calibration_provenance_path(combined_path)
+    if not hb.path_exists(sidecar):
+        if current['calibration_allocation_method'] == 'change_matrix':
+            return True  # Written before provenance existed: a legacy change-matrix table.
+        raise NameError('Combined coefficients ' + combined_path + " have no provenance, so they cannot be reused for 'projection'. Use a fresh project root.")
+    with open(sidecar) as f:
+        stored = json.load(f)
+    differing = sorted(k for k in set(stored) | set(current) if stored.get(k) != current.get(k))
+    if differing:
+        raise NameError('Combined coefficients ' + combined_path + ' no longer match their tiles or settings (' + ', '.join(differing)
+                        + '). Use a fresh project root; a stale combined table is not reused.')
+    return True
+
+def write_combined_coefficients_provenance(p, combined_path, tile_coefficient_paths):
+    with open(calibration_provenance_path(combined_path), 'w') as f:
+        json.dump(combined_coefficients_provenance(p, tile_coefficient_paths), f, indent=1)
+
+def calibration_block_selection(p):
+    """What the cached calibration block lists were selected from: method, spatial and block configuration, and (under
+    'projection', which prunes on them) the identities of the opening and ending maps and the pixel-area raster."""
+    method = resolve_calibration_allocation_method(p)
+    selection = {'calibration_allocation_method': method}
+    if method != 'projection':
+        return selection
+    subset = getattr(p, 'subset_of_blocks_to_run', None)
+    selection.update({
+        'aoi': str(getattr(p, 'aoi', None)),
+        'bb': [float(i) for i in p.bb] if getattr(p, 'bb', None) is not None else None,
+        'processing_resolution': float(p.processing_resolution),
+        'fine_resolution': float(p.fine_resolution),
+        'coarse_resolution': float(p.coarse_resolution),
+        'subset_of_blocks_to_run': [int(i) for i in subset] if subset is not None else None,
+        'training_start_year': int(p.training_start_year),
+        'training_end_year': int(p.training_end_year),
+        'lulc_start': file_identity(p.lulc_simplified_paths[p.training_start_year]),
+        'lulc_end': file_identity(p.lulc_simplified_paths[p.training_end_year]),
+        'hectares_per_fine_cell': file_identity(p.aoi_ha_per_cell_fine_path),
+    })
+    return selection
+
+def check_calibration_block_lists_cache(p, block_lists_dir):
+    """Refuse cached calibration block lists that were not selected from the current inputs and settings.
+
+    Under 'change_matrix' only the method is checked, and lists cached before the sidecar existed are accepted. Under
+    'projection' the sidecar must exist and match calibration_block_selection(p) in full, because a tile pruned as
+    unchanged has no tile provenance that could catch a later change to its inputs.
+    """
+    method = resolve_calibration_allocation_method(p)
+    sidecar = os.path.join(block_lists_dir, 'calibration_blocks_provenance.json')
+    if not hb.path_exists(sidecar):
+        if method == 'projection':
+            raise NameError('Cached calibration block lists in ' + block_lists_dir + " have no provenance; 'projection' prunes by per-pixel "
+                            'net change and cannot reuse them. Use a fresh project root.')
+        return
+    with open(sidecar) as f:
+        stored = json.load(f)
+    if stored.get('calibration_allocation_method') != method:
+        raise NameError('Cached calibration block lists in ' + block_lists_dir + ' were pruned for '
+                        + repr(stored.get('calibration_allocation_method')) + ', not ' + repr(method) + '. Use a fresh project root.')
+    if method != 'projection':
+        return
+    current = json.loads(json.dumps(calibration_block_selection(p)))
+    differing = sorted(k for k in set(stored) | set(current) if stored.get(k) != current.get(k))
+    if differing:
+        raise NameError('Cached calibration block lists in ' + block_lists_dir + ' were selected from different inputs or settings ('
+                        + ', '.join(differing) + '). Tiles pruned as unchanged would not be re-checked. Use a fresh project root.')
+
+def write_calibration_block_lists_provenance(p, block_lists_dir):
+    with open(os.path.join(block_lists_dir, 'calibration_blocks_provenance.json'), 'w') as f:
+        json.dump(calibration_block_selection(p), f, indent=1)
+
+def block_has_observed_net_change(p, fine_block, coarse_block):
+    """True if any changing class has a nonzero per-pixel net hectare change in any coarse cell of the block, or if any
+    cell is observed at the start and missing at the end (so the tile reaches the refusal in calibration_zones_projection).
+
+    Used to prune calibration tiles under 'projection': count-based coarse differences (uniform pixel area) can be zero
+    where the per-pixel net change the fit requests is not.
+    """
+    start = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.training_start_year], fine_block).astype(np.int64)
+    end = hb.load_geotiff_chunk_by_cr_size(p.lulc_simplified_paths[p.training_end_year], fine_block).astype(np.int64)
+    ha = hb.load_geotiff_chunk_by_cr_size(p.aoi_ha_per_cell_fine_path, fine_block).astype(np.float64)
+    start_observed = start != hb.get_ndv_from_path(p.lulc_simplified_paths[p.training_start_year])
+    ndv_end = hb.get_ndv_from_path(p.lulc_simplified_paths[p.training_end_year])
+    valid = np.where(start_observed & (end != ndv_end), 1, 0)
+    aspect_ratio = int(fine_block[2]) // int(coarse_block[2])
+    if np.any(start_observed & (end == ndv_end)):
+        return True  # calibration_zones_projection refuses end-only missing observations; prune would hide them
+    requests, _, _ = observed_net_requests_ha(start, end, ha, valid, list(p.changing_class_indices), aspect_ratio)
+    return bool(np.any(requests != 0))

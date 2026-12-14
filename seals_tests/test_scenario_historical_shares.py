@@ -310,17 +310,6 @@ def test_two_rows_writing_one_directory_with_aliases_of_one_setting_are_accepted
             scenario_row('baseline', paths)]
     initialize(root, paths, rows, monkeypatch)
 
-@pytest.mark.parametrize('value', ['projection', 'anything'])
-def test_a_calibration_method_this_version_does_not_have_is_refused(tmp_path, monkeypatch, value):
-    root = str(tmp_path)
-    paths = prepare(root)
-    rows = [dict(scenario_row('cf', paths, allocation_method='gridded'), calibration_allocation_method=value),
-            dict(scenario_row('baseline', paths), calibration_allocation_method=value)]
-    with pytest.raises(NameError, match='calibration_allocation_method'):
-        initialize(root, paths, rows, monkeypatch)
-    rows = [dict(row, calibration_allocation_method='change_matrix') for row in rows]
-    initialize(root, paths, rows, monkeypatch, project='accepted')
-
 @pytest.mark.parametrize('options, message', [
     (dict(allocation_method='net_change', net_change_from_to_rule='historical_controlled'), 'needs historical_transitions_path'),
     (dict(allocation_method='net_change', net_change_from_to_rule='proportional_controlled', historical_transitions_path='HISTORY'), 'used only by'),
