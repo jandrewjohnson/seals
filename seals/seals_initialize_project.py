@@ -18,6 +18,27 @@ from seals import config
 from seals import seals_tasks
 
 
+def initialize_scenarios(p, input_path):
+    """Load the scenarios CSV with hb.initialize_scenarios, after checking that every history file it names is on local disk.
+
+    hb.initialize_scenarios hydrates row 0 with p.get_path, which may download a file it cannot find locally. SEALS never downloads a
+    history file, so this reads the CSV first and refuses any historical_transitions_path that is not a local file, in whatever row.
+    initialize_project refuses a CSV that names a history file and was not loaded through here. Use it in place of hb.initialize_scenarios
+    in any SEALS run file.
+
+    Args:
+        p: ProjectFlow object.
+        input_path: filename (resolved via input/ then base_data) or full path to the scenarios CSV.
+
+    Returns:
+        The loaded DataFrame (also stored as p.scenarios_df).
+    """
+    csv_path = input_path if os.path.exists(str(input_path)) else p.get_path(input_path)
+    seals_utils.check_history_paths_are_local(p, pd.read_csv(csv_path), csv_path)
+    hb.initialize_scenarios(p, csv_path)
+    p.history_paths_checked_for = p.scenario_definitions_path
+    return p.scenarios_df
+
 def initialize_project(p):
     """Seals' model initializer for the new run-file anatomy: call after hb.initialize_parameters / hb.initialize_scenarios.
 
@@ -28,7 +49,7 @@ def initialize_project(p):
     # set_derived_attributes below reads scenario row-0 hydrated attributes, so a seals
     # project must have its scenarios file initialized before this call.
     if not hasattr(p, 'scenarios_df'):
-        raise RuntimeError('seals initialize_project(p) was called before the scenarios file was initialized: p.scenarios_df does not exist. Call hb.initialize_scenarios(p, p.scenario_definitions_filename) BEFORE any model initialize_project call (EE Spec ordering rule).')
+        raise RuntimeError('seals initialize_project(p) was called before the scenarios file was initialized: p.scenarios_df does not exist. Call seals_initialize_project.initialize_scenarios(p, p.scenario_definitions_filename) BEFORE any model initialize_project call (EE Spec ordering rule).')
 
     set_advanced_options(p)
     # Every row's allocator options are checked now, so a bad value or a net_change row without a from-to rule stops the run before it starts.

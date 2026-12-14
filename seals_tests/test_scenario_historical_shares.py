@@ -1,6 +1,6 @@
 """The historical-share options from a scenarios CSV to the allocated maps, with their aliases, history files and allocation provenance.
 
-The chain is the real one: hb.initialize_scenarios, seals_initialize_project.initialize_project (which checks every row, its history file and
+The chain is the real one: seals_initialize_project.initialize_scenarios, seals_initialize_project.initialize_project (which checks every row, its history file and
 its correspondences), the real seals_main.allocations iterator, regional_demand_feasibility, allocation_zones with allocation, and
 regional_transitions. Only set_derived_attributes is replaced, because it needs real base maps; the row check derives classes from the
 fixture's own correspondence files with the code set_derived_attributes runs. All data are tiny synthetic rasters and CSVs under tmp_path.
@@ -109,7 +109,7 @@ def initialize(root, paths, rows, monkeypatch, project='project'):
     pd.DataFrame(rows).to_csv(csv_path, index=False)
     monkeypatch.setattr(seals_utils, 'set_derived_attributes', lambda p: None)
     p = hb.ProjectFlow(project_dir=os.path.join(root, project))
-    hb.initialize_scenarios(p, csv_path)
+    seals_initialize_project.initialize_scenarios(p, csv_path)
     seals_initialize_project.initialize_project(p)
     return p
 
@@ -339,8 +339,7 @@ def test_invalid_combinations_stop_initialize_project(tmp_path, monkeypatch, opt
     root = str(tmp_path)
     paths = prepare(root)
     options = {k: (paths['history_a'] if v == 'HISTORY' else v) for k, v in options.items()}
-    # The baseline row comes first: hb.initialize_scenarios hydrates row 0 itself, before any SEALS check, with p.get_path.
-    rows = [scenario_row('baseline', paths), scenario_row('cf', paths, **options)]
+    rows = [scenario_row('cf', paths, **options), scenario_row('baseline', paths)]
     with pytest.raises(NameError, match=message):
         initialize(root, paths, rows, monkeypatch)
 
@@ -352,6 +351,44 @@ def test_a_relative_history_path_is_found_in_the_project_input_without_download(
     rows = [scenario_row('cf', paths, **history_options('histories/h.csv')), scenario_row('baseline', paths)]
     p = initialize(root, paths, rows, monkeypatch)
     assert seals_utils.local_input_path(p, 'histories/h.csv') == os.path.normpath(os.path.join(project_input, 'h.csv'))
+
+def test_a_missing_history_path_in_row_0_is_refused_before_get_path_sees_it(tmp_path, monkeypatch):
+    """The projection row comes first, so hb.initialize_scenarios would hydrate its history path with p.get_path: the SEALS loader stops first."""
+    root = str(tmp_path)
+    paths = prepare(root)
+    asked = []
+    real_get_path = hb.ProjectFlow.get_path
+    def recording_get_path(self, relative_path, *args, **kwargs):
+        asked.append(str(relative_path))
+        return real_get_path(self, relative_path, *args, **kwargs)
+    monkeypatch.setattr(hb.ProjectFlow, 'get_path', recording_get_path)
+    rows = [scenario_row('cf', paths, **history_options('histories/missing.csv')), scenario_row('baseline', paths)]
+    with pytest.raises(NameError, match=r'scenarios row 1 .*does not download'):
+        initialize(root, paths, rows, monkeypatch)
+    assert not any('missing.csv' in path for path in asked)
+
+def test_a_csv_with_a_history_path_loaded_by_hb_initialize_scenarios_is_refused(tmp_path, monkeypatch):
+    """A run file that bypasses the SEALS loader cannot use a history file: initialize_project names the loader to use."""
+    root = str(tmp_path)
+    paths = prepare(root)
+    csv_path = os.path.join(root, 'in', 'project_scenarios.csv')
+    pd.DataFrame([scenario_row('baseline', paths), scenario_row('cf', paths, **history_options(paths['history_a']))]).to_csv(csv_path, index=False)
+    monkeypatch.setattr(seals_utils, 'set_derived_attributes', lambda p: None)
+    p = hb.ProjectFlow(project_dir=os.path.join(root, 'project'))
+    hb.initialize_scenarios(p, csv_path)
+    with pytest.raises(NameError, match='seals_initialize_project.initialize_scenarios'):
+        seals_initialize_project.initialize_project(p)
+
+def test_a_csv_without_history_paths_still_loads_with_hb_initialize_scenarios(tmp_path, monkeypatch):
+    root = str(tmp_path)
+    paths = prepare(root)
+    csv_path = os.path.join(root, 'in', 'project_scenarios.csv')
+    rows = [scenario_row('baseline', paths), scenario_row('cf', paths, allocation_method='net_change', net_change_from_to_rule='proportional_controlled')]
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+    monkeypatch.setattr(seals_utils, 'set_derived_attributes', lambda p: None)
+    p = hb.ProjectFlow(project_dir=os.path.join(root, 'project'))
+    hb.initialize_scenarios(p, csv_path)
+    seals_initialize_project.initialize_project(p)
 
 @pytest.mark.parametrize('edit, message', [
     (lambda df: df.assign(src_id=df['src_id'].replace(3, 6)), 'not one of this run'),

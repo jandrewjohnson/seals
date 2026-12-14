@@ -26,7 +26,7 @@ def run_project(p):
     # Scenarios: the rows of work. The caller chose which CSV, because that is
     # exactly what a variant run varies. The CSV ships in input_template/ beside
     # this run file and is read there in place (a copy in input/ would shadow it).
-    hb.initialize_scenarios(p, p.scenario_definitions_filename)
+    seals_initialize_project.initialize_scenarios(p, p.scenario_definitions_filename)
 
     # Seals' model initializer: advanced options, derived attributes, calibration
     # override dict, logger. Must come after the scenarios load (EE Spec ordering rule).

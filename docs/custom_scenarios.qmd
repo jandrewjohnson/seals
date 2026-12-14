@@ -51,245 +51,147 @@ Values in the Example column are taken from the shipped `standard_scenarios.csv`
 
 Paths are **ref_paths**: relative locations resolved by `p.get_path()`, which
 searches the project `input/` dir, then `base_data`, then the cloud bucket,
-downloading if needed. Always write them with **forward slashes**, on every
+downloading if needed. `historical_transitions_path` is the exception: it is only ever
+looked for on local disk. Always write them with **forward slashes**, on every
 platform.
 
 ### Optional allocator columns
 
-Six optional columns choose how each scenario row turns its coarse net
-changes into a fine map. A row without them, or a CSV without them, allocates
-as SEALS always has.
+These columns choose how a scenario row turns its coarse net changes into a
+fine map. A CSV without them, or a row that leaves them blank, allocates as
+SEALS always has (`gridded`).
 
-| Column | Values | Blank or absent |
-|---|---|---|
-| `allocation_method` | `gridded`, or `net_change` (alias `donor_to_recipient`) | `gridded` |
-| `net_change_from_to_rule` | `proportional`, `proportional_repaired`, `proportional_controlled`, `historical_controlled` (aliases below); required with `net_change` | blank |
-| `historical_transitions_path` | path of a history file; required with `historical_controlled`, refused with anything else | blank |
-| `historical_proportional_smoothing` | number in [0, 1]; only with `historical_controlled` | `0.05` with `historical_controlled` |
-| `whole_pixel_rounding_experimental` | `True`/`False` or `1`/`0`; experimental, only acts with `net_change` | `False` |
-| `regional_targets_must_be_met` | `True`/`False` or `1`/`0`; stops the run where a region misses its target | `False` |
-
-#### What the two methods do
-
-Both methods read the same input: for every coarse cell, the net change in
-hectares of each changing class. They differ in how the classes that shrink
-give up their pixels.
-
-- **`gridded`** places only the gains. It ranks pixels by suitability for each
-  class that grows, and whatever class was on a chosen pixel loses it. A class
-  can therefore lose land it was not asked to lose, including a class whose
-  request was zero or positive, unless `allow_contracting` adds the displaced
-  area back to its goal. No from-to split is formed.
-- **`net_change`** places gains and losses together. Only a class whose
-  request is negative gives pixels, only a class whose request is positive
-  takes them, and a class with a zero request keeps every pixel. Because net
-  requests fix how much each class gives and takes but not who gives to whom,
-  `net_change_from_to_rule` first decides that split in whole pixels. The
-  pixels are then chosen by the same allocator calibration uses.
-
-#### What the from-to rules do
-
-| Rule | Starting split | Rounding to whole pixels | Pixel capacity check | Where the split cannot be placed | Status |
+| Column | Values | Meaning | Blank or absent | Required with | Refused with |
 |---|---|---|---|---|---|
-| `proportional` | each donor gives to each receiver in proportion to the receiver's gain | largest remainders over the whole matrix | none | places what it can and reports the rest | tested |
-| `proportional_repaired` | as `proportional` | as `proportional` | yes | moves the split as little as needed to place the most pixels | tested |
-| `proportional_controlled` | proportional shares on the pairs the pixels allow, fitted to the pass's whole-pixel totals | every pair at the floor or ceiling of its fitted share | yes, after rounding | refuses the coarse cell | experimental |
-| `historical_controlled` | as above, with each donor's shares taken from a history file | as above | yes, after rounding | refuses the coarse cell | experimental |
+| `allocation_method` | `gridded`, `net_change` | how coarse net changes become pixels (table below) | `gridded` | | |
+| `net_change_from_to_rule` | `proportional`, `proportional_repaired`, `proportional_controlled`, `historical_controlled` | which shrinking class gives to which growing class (table below); ignored with `gridded` | none | `net_change` | |
+| `historical_transitions_path` | path of a local CSV | your record of past gross transitions (format below) | none | `historical_controlled` | any other rule |
+| `historical_proportional_smoothing` | number in [0, 1] | weight of the proportional shares mixed into the historical shares | `0.05` | | any rule but `historical_controlled` |
+| `whole_pixel_rounding_experimental` | `True`/`False`, `1`/`0` | experimental regional rounding of budgets to whole pixels; acts only with `net_change` | `False` | | |
+| `regional_targets_must_be_met` | `True`/`False`, `1`/`0` | stop the run where a region misses a class target by more than one pixel | `False` | | |
 
-- **Proportional is never an equal split.** If forest loses 100 ha while
-  cropland gains 90 ha and urban 10 ha, forest gives 90 ha to cropland and
-  10 ha to urban.
-- **The pixel capacity check** ("repaired") groups a coarse cell's movable
-  pixels by the class they are and the classes they may become. It first
-  finds the largest number of pixels any split can place, then the split
-  closest to the starting one that places that many. It changes the split,
-  never the class totals. It does not make a map more accurate: it only
-  respects which pixels may become which class. Where several splits are
-  equally close, the solver picks one, so the order classes are listed in can
-  change the result.
-- **Controlled rounding** keeps every pair at the floor or ceiling of its
-  fitted share. Greedy rounding can break this: with three donors and three
-  receivers of 2 pixels each, every pair's share is 2/3 of a pixel, and the
-  greedy pass gives one pair 2 pixels. The guarantee holds for the starting
-  split. The capacity check that follows may move a pair away from it, so
-  the final split carries no general floor-or-ceiling guarantee.
-- **The two controlled rules never fall back to another rule.** Where a
-  donor has no receiver it may become, the totals cannot be met on the pairs
-  the pixels allow, or a numerical step fails, the coarse cell is left
-  unchanged. Every class with a nonzero request there is reported as not met,
-  with a reason starting `refused:`, however small the request.
-- **Aliases** are other spellings of the same value. They give the same maps
-  and the same provenance, so changing only the spelling reuses earlier maps:
-  `donor_to_recipient` for `net_change`, `proportional_unadjusted` for
-  `proportional`, `proportional_group_adjusted` for `proportional_repaired`,
-  and `controlled_proportional_repaired` and `historical_repaired` (earlier
-  names) for the two controlled rules.
+**Methods** (`allocation_method`):
 
-#### Historical shares and the smoothing weight
+| Value | Also accepted | What it does |
+|---|---|---|
+| `gridded` | | Places only the gains: pixels are ranked by suitability for each growing class, and whatever class was there loses the pixel. A class can lose land it was not asked to lose. |
+| `net_change` | `donor_to_recipient` | Places gains and losses together: only classes asked to shrink give pixels, only classes asked to grow take them, and a class with a zero request keeps every pixel. A from-to rule decides who gives to whom. |
 
-`historical_controlled` takes each donor's preferred receivers from gross
-historical transitions: how many hectares of each class became each other
-class over a past window. A donor's shares among its current receivers are
-its historical hectares to them, renormalized. A donor with no historical
-hectares to any current receiver takes proportional shares and is listed in
-the allocation diagnostics as a fallback.
+**From-to rules** (`net_change_from_to_rule`). Net requests fix how much each
+class gives and takes, not who gives to whom. The rule decides that split in
+whole pixels for each coarse cell, and the pixels are then chosen by the
+allocator calibration uses.
 
-`historical_proportional_smoothing` is the weight of the **proportional**
-shares, not of history. Each donor's share is (1 − w) × historical + w ×
-proportional, so:
+| Value | Also accepted | Starting shares | Rounding to whole pixels | Pixel capacity adjustment | If the split cannot be placed | Status |
+|---|---|---|---|---|---|---|
+| `proportional` | `proportional_unadjusted` | each donor gives in proportion to each receiver's gain | largest remainders | no | places what it can, reports the rest | tested |
+| `proportional_repaired` | `proportional_group_adjusted` | as `proportional` | largest remainders | yes | places what it can, reports the rest | tested |
+| `proportional_controlled` | `controlled_proportional_repaired` | as `proportional` | controlled | yes | leaves the coarse cell unchanged (`refused:`) | experimental |
+| `historical_controlled` | `historical_repaired` | from your history file, smoothed | controlled | yes | leaves the coarse cell unchanged (`refused:`) | experimental |
 
-- `0.05` (the default) keeps 95% of the historical shares and keeps every
-  allowed pair slightly above zero.
-- `1` gives exactly the `proportional_controlled` map.
-- `0` uses history alone. A pair history never saw then stays at zero, which
-  makes refusals more likely.
+- **Proportional** means in proportion to the receivers' gains, never an
+  equal split.
+- **Pixel capacity adjustment** (`_repaired`, and both `_controlled` rules):
+  some pixels may not become some classes. The split is moved as little as
+  needed so the most pixels can be placed. Class totals do not change. This
+  respects which pixels may become which class. It does not make the map more
+  accurate.
+- **Controlled** means controlled rounding: the donor-by-receiver shares are
+  rounded to whole pixels jointly, so each donor's pixel total and each
+  receiver's pixel total are kept, and every pair gets the floor or the
+  ceiling of its share. This holds for the split before the capacity
+  adjustment, which may then move it. It does not mean exact hectares, and it
+  is not a claim of better prediction.
+- The two controlled rules never fall back to another rule. Where no split
+  fits, the coarse cell is left unchanged and every class with a nonzero
+  request there is reported as not met, with a reason starting `refused:`.
+- Every spelling in a row of this table gives the same maps and the same
+  provenance.
 
-The history only sets the starting split. The pixel capacity check may move
-away from it.
+**Historical shares.** `historical_controlled` sets each donor's starting
+shares from your history file: its historical hectares to each of its current
+receivers, renormalized. With w = `historical_proportional_smoothing`, each
+donor's share is
 
-#### The history file
+  share = (1 − w) × historical share + w × proportional share
 
-One CSV per history, UTF-8, one row per source and destination class, with
-exactly these columns:
+- `w = 1` gives the `proportional_controlled` map. `w = 0` uses history
+  alone, so a pair history never saw stays at zero and refusals become more
+  likely. Smoothing keeps every allowed pair slightly possible.
+- `0.05` is a provisional default. It has not been calibrated or validated
+  against observed change, and is not a recommended optimum.
+- A donor with no historical hectares to any current receiver takes the
+  proportional shares and is listed in the allocation diagnostics.
+- The history sets only the starting split. The capacity adjustment may
+  move away from it.
+
+**The history file.** SEALS does not ship or create a history file.
+`historical_transitions_path` must point to a CSV that you supply or prepare
+from observed land-cover maps: actual gross hectares that went from each
+class to each other class over a past window. SEALS looks for it only on
+local disk (the project `input/` and `intermediate/` directories,
+`input_template/`, then `base_data`) and never downloads it.
 
 | Column | Content |
 |---|---|
-| `src_id`, `dst_id` | class ids of the row's own correspondence, changing classes only |
+| `src_id`, `dst_id` | changing-class ids of the row's own correspondence (seals7: 1 urban, 2 cropland, 3 grassland, 4 forest, 5 othernat; 6 water and 7 other never change) |
 | `src_label`, `dst_label` | their labels in that correspondence |
-| `gross_ha` | gross hectares that went from `src` to `dst`, never net of the reverse; finite and ≥ 0 |
-| `window_start_year`, `window_end_year` | the observed window, the same on every row |
+| `gross_ha` | gross hectares from `src` to `dst`, not net of the reverse; finite and ≥ 0 |
+| `window_start_year`, `window_end_year` | the observed window, the same on every row; `start < end <=` the baseline row's `key_base_year` |
 | `source_label` | where the numbers come from, the same on every row |
 
-`initialize_project` checks the file before anything runs, against the
-changing classes derived from that row's own `lulc_correspondence_path` and
-`coarse_correspondence_path`. It refuses:
+Pairs not listed are 0. A file with unknown or non-changing ids, labels that
+do not match, duplicate pairs, same-class rows, extra or missing columns, or a
+window after the base year stops the run before it starts.
 
-- an unknown or non-changing class id;
-- a label that does not match its id;
-- a duplicate pair, or hectares on a class staying the same class;
-- negative or non-numeric hectares;
-- extra or missing columns;
-- a window that is not `start < end <= base year`.
+**Loading the CSV.** A run file that uses a history file must load the
+scenarios CSV with `seals_initialize_project.initialize_scenarios(p, filename)`
+instead of `hb.initialize_scenarios`. The SEALS loader checks that every
+history path is a local file before any row is read into `p`, in whatever
+row it appears. `initialize_project` refuses a CSV that names a history file
+and was loaded another way. The shipped `run_seals.py` uses the SEALS loader.
 
-The base year is the `key_base_year` of the baseline row the scenario's
-`baseline_reference_label` names, so no projected land cover can enter a
-history. Pairs not listed are 0.
+**Rows and refusals.** A column the CSV has is authoritative for every row,
+and a blank cell takes the default. A row that selects `net_change` in the
+CSV must give its rule in the same CSV. Two projection rows that write the
+same scenario directory (same exogenous, climate, model and counterfactual
+labels) must have the same settings: give each variant its own
+`counterfactual_label`. `initialize_project` checks every row before anything
+runs and names the file, row and accepted values on any refusal.
 
-SEALS looks for the file only on local disk: the project `input/` and
-`intermediate/` directories, `input_template/`, then `base_data`. It never
-downloads a history file. One caveat: `hb.initialize_scenarios` resolves the
-first row of the CSV itself, before SEALS checks anything, so keep the
-baseline row first.
+**What to know before using the results:**
 
-With the shipped seals7 correspondences, the changing classes are 1 urban,
-2 cropland, 3 grassland, 4 forest and 5 othernat. Water (6) and other (7)
-never change. An illustrative file (the hectares are invented):
+- Pixels on the geographic grid SEALS writes differ in area, so hectare
+  targets are met in whole pixels. A class is reported **met** when it is
+  within one pixel's area of its request. `net_change_allocation_report.csv`
+  (one per tile) gives the requested, final and residual hectares of every
+  coarse cell and class against the original request.
+- Map file names do not name the allocator. `allocation_provenance.json` in
+  each scenario-year allocation directory records the settings. Maps made
+  with other settings are refused, not reused: use a fresh project directory
+  or delete that scenario's allocation outputs. Maps with no record are reused
+  only for `gridded`.
+- This version calibrates only on the change matrix
+  (`calibration_allocation_method` blank or `change_matrix`). A `net_change`
+  run therefore compares allocators on the same frozen coefficients. It is not
+  a calibration matched to that allocator.
+- The controlled rules are experimental. They pass synthetic tests from this
+  CSV to the maps but have not been evaluated against observed land-cover
+  change.
 
-```csv
-src_id,dst_id,src_label,dst_label,gross_ha,window_start_year,window_end_year,source_label
-4,2,forest,cropland,14280.4,2005,2015,esa_rwa_2005_2015
-4,3,forest,grassland,3910.2,2005,2015,esa_rwa_2005_2015
-3,2,grassland,cropland,8640.0,2005,2015,esa_rwa_2005_2015
-3,1,grassland,urban,920.5,2005,2015,esa_rwa_2005_2015
-2,1,cropland,urban,1530.8,2005,2015,esa_rwa_2005_2015
-5,2,othernat,cropland,2210.0,2005,2015,esa_rwa_2005_2015
-```
-
-#### Rows, defaults and refusals
-
-- A column the CSV has is authoritative for every row, and a blank cell
-  takes the default. Without the column, every row takes the value on `p`:
-  the default, or what the run file sets after `initialize_project`.
-- One exception: a row that selects `net_change` in the CSV must give its
-  from-to rule in a `net_change_from_to_rule` column of the same CSV. A rule
-  the run file sets after `initialize_project` comes too late, because the
-  rows are checked inside it.
-- Each scenario and year gets its own options through the allocations
-  iterator, so the row order changes nothing.
-- `initialize_project` checks every row, the first included, before anything
-  runs. It stops with the CSV file, the row and the accepted values on:
-  - an unknown value, or `net_change` without a from-to rule;
-  - a history file or smoothing weight on a row that does not use
-    `historical_controlled`, which would otherwise be silently ignored;
-  - a smoothing weight outside [0, 1];
-  - two projection rows writing the same scenario directory (the same
-    exogenous, climate, model and counterfactual labels) with different
-    allocation settings. Give each variant its own `counterfactual_label`.
-
-#### Hectares, whole pixels and tolerance
-
-Fine pixels cover different areas: on the geographic WGS84 grid SEALS writes,
-a pixel shrinks toward the poles. Every map gives each pixel a whole class.
-`net_change` therefore aims at each class's requested hectares in whole
-pixels, repeats a coarse cell with corrected pixel counts while some class
-misses by more than that cell's largest pixel (up to 15 passes), and keeps
-the closest pass.
-
-- A class is reported **met** when it is within that tolerance, one pixel's
-  area. Met does not mean exact: the residual is reported next to it.
-- `net_change_allocation_report.csv` (one per tile) gives, for every coarse
-  cell and class, the requested, final and residual hectares against the
-  **original** request, the tolerance, met, and the reason where not met.
-  Residuals are never rescaled to what pixels could carry.
-- Within-cell residuals do not cancel across a region.
-- In small exact tests, the whole-pixel answer the rules reach is often not
-  the best possible one: with unequal pixel areas they stop once within
-  tolerance, which can leave an avoidable miss of up to a pixel per class.
-- `whole_pixel_rounding_experimental` stays off by default. It rounds regional
-  budgets with each coarse cell's mean pixel area, so it does not conserve
-  the hectares of the actual pixels that change.
-
-#### Reusing maps: allocation provenance
-
-Map file names do not name the allocation settings. So before a stitched map
-or a tile is kept, SEALS compares the settings it was made with against the
-current ones. The settings are recorded in `allocation_provenance.json` in
-each scenario-year allocation directory, before the first tile is written:
-
-- the canonical method and rule;
-- the whole-pixel flag;
-- for `historical_controlled`, the smoothing weight and the history file's
-  content hash, window and source label.
-
-`regional_targets_must_be_met` is not recorded, because it never changes a
-map.
-
-- **Same settings** (an alias spelling counts as the same): the maps are
-  reused.
-- **Different settings**: the run stops. Use a fresh project directory
-  (`run_mode='full'` or a new `project_name`), or delete that scenario's
-  allocation and stitched outputs.
-- **No record** (maps made before this check existed): they are reused only
-  for the default `gridded` allocator, as SEALS always reused them, and
-  refused for anything else.
-
-#### Calibration
-
-This version calibrates only on the change matrix.
-`calibration_allocation_method` may be blank or `change_matrix`; any other
-value, including `projection`, stops the run rather than falling back to
-the change matrix without a word. Running `net_change` with coefficients
-calibrated this way is a comparison of allocators on frozen coefficients,
-not a calibration matched to that allocator, and should be labelled so.
-
-#### Example: comparing allocators in one CSV
-
-Each variant has its own `counterfactual_label`, so each writes its own maps.
-Only the columns that matter are shown. A real CSV also carries the columns
-of the example below, and the history path is illustrative.
+**Example.** A complete CSV comparing four allocators for Rwanda in 2030 on
+the same inputs. Each variant has its own `counterfactual_label`, so each
+writes its own maps. The history path is a placeholder: the run stops until
+you put a history file you prepared at that path.
 
 ```csv
-scenario_label,scenario_type,counterfactual_label,years,baseline_reference_label,key_base_year,allocation_method,net_change_from_to_rule,historical_transitions_path,historical_proportional_smoothing
-baseline_luh2-message,baseline,,2017,,2017,,,,
-ssp2_rcp45_luh2-message_bau,bau,bau,2030,baseline_luh2-message,2017,gridded,,,
-ssp2_rcp45_luh2-message_bau_group,bau,bau_group,2030,baseline_luh2-message,2017,net_change,proportional_repaired,,
-ssp2_rcp45_luh2-message_bau_ctrl,bau,bau_ctrl,2030,baseline_luh2-message,2017,net_change,proportional_controlled,,
-ssp2_rcp45_luh2-message_bau_hist,bau,bau_hist,2030,baseline_luh2-message,2017,net_change,historical_controlled,histories/rwa_2005_2015.csv,0.05
+scenario_label,scenario_type,aoi,exogenous_label,climate_label,model_label,counterfactual_label,years,baseline_reference_label,base_years,key_base_year,comparison_counterfactual_labels,time_dim_adjustment,coarse_projections_input_path,lulc_src_label,lulc_simplification_label,lulc_correspondence_path,coarse_src_label,coarse_simplification_label,coarse_correspondence_path,lc_class_varname,dimensions,calibration_parameters_source,base_year_lulc_path,regional_projections_input_path,regions_vector_path,regions_column_label,additional_protected_class_labels,allocation_method,net_change_from_to_rule,historical_transitions_path,historical_proportional_smoothing
+baseline_luh2-message,baseline,RWA,baseline,rcp45,luh2-message,,2017,,2017,2017,,add2015,luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc,esa,seals7,seals/default_inputs/esa_seals7_correspondence.csv,luh2-14,seals7,seals/default_inputs/luh2-14_seals7_correspondence.csv,all_variables,time,seals/default_inputs/default_global_coefficients.csv,lulc/esa/lulc_esa_2017.tif,,cartographic/ee/ee_r264_correspondence.gpkg,ee_r264_label,,,,,
+ssp2_rcp45_luh2-message_bau,bau,RWA,ssp2,rcp45,luh2-message,bau,2030,baseline_luh2-message,2017,2017,,add2015,luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc,esa,seals7,seals/default_inputs/esa_seals7_correspondence.csv,luh2-14,seals7,seals/default_inputs/luh2-14_seals7_correspondence.csv,all_variables,time,seals/default_inputs/default_global_coefficients.csv,lulc/esa/lulc_esa_2017.tif,,cartographic/ee/ee_r264_correspondence.gpkg,ee_r264_label,,,,,
+ssp2_rcp45_luh2-message_bau_repaired,bau,RWA,ssp2,rcp45,luh2-message,bau_repaired,2030,baseline_luh2-message,2017,2017,,add2015,luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc,esa,seals7,seals/default_inputs/esa_seals7_correspondence.csv,luh2-14,seals7,seals/default_inputs/luh2-14_seals7_correspondence.csv,all_variables,time,seals/default_inputs/default_global_coefficients.csv,lulc/esa/lulc_esa_2017.tif,,cartographic/ee/ee_r264_correspondence.gpkg,ee_r264_label,,net_change,proportional_repaired,,
+ssp2_rcp45_luh2-message_bau_controlled,bau,RWA,ssp2,rcp45,luh2-message,bau_controlled,2030,baseline_luh2-message,2017,2017,,add2015,luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc,esa,seals7,seals/default_inputs/esa_seals7_correspondence.csv,luh2-14,seals7,seals/default_inputs/luh2-14_seals7_correspondence.csv,all_variables,time,seals/default_inputs/default_global_coefficients.csv,lulc/esa/lulc_esa_2017.tif,,cartographic/ee/ee_r264_correspondence.gpkg,ee_r264_label,,net_change,proportional_controlled,,
+ssp2_rcp45_luh2-message_bau_historical,bau,RWA,ssp2,rcp45,luh2-message,bau_historical,2030,baseline_luh2-message,2017,2017,,add2015,luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc,esa,seals7,seals/default_inputs/esa_seals7_correspondence.csv,luh2-14,seals7,seals/default_inputs/luh2-14_seals7_correspondence.csv,all_variables,time,seals/default_inputs/default_global_coefficients.csv,lulc/esa/lulc_esa_2017.tif,,cartographic/ee/ee_r264_correspondence.gpkg,ee_r264_label,,net_change,historical_controlled,histories/rwa_esa_2005_2015_gross_transitions.csv,0.05
 ```
-
-The two controlled rules are experimental. They pass synthetic tests of the
-full chain from this CSV to the maps, but have not yet been evaluated against
-observed land-cover change.
 
 ### A note on `scenario_type`
 

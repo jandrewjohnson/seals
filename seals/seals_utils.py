@@ -937,6 +937,26 @@ def check_allocation_provenance(p, year_dir, outputs_exist, where=''):
         json.dump(record, f, indent=1)
     return current
 
+def check_history_paths_are_local(p, scenarios_df, csv_path):
+    """Refuse a scenarios CSV that names a history file not on local disk, before any of its rows is hydrated.
+
+    hb.initialize_scenarios hydrates row 0 with p.get_path, which asks the cloud bucket for a file it cannot find locally. A history file is
+    the user's own record of past change and is never downloaded, so every non-blank historical_transitions_path, in any row, must already
+    be a local file. The full check of each file runs later, in check_scenario_allocation_options."""
+    if 'historical_transitions_path' not in scenarios_df.columns:
+        return
+    for position, value in enumerate(scenarios_df['historical_transitions_path']):
+        if not _is_blank_option(value) and local_input_path(p, value) is None:
+            raise NameError('historical_transitions_path ' + repr(str(value).strip()) + ' in scenarios row ' + str(position + 1) + ' of ' +
+                            str(csv_path) + ' is not a local file in the project input directories or base_data. SEALS does not download '
+                            'history files: prepare the file and put it there first.')
+
+def scenarios_name_a_history_file(scenarios_df):
+    """True when any row of scenarios_df gives a historical_transitions_path."""
+    if 'historical_transitions_path' not in scenarios_df.columns:
+        return False
+    return any(not _is_blank_option(value) for value in scenarios_df['historical_transitions_path'])
+
 def check_scenario_allocation_options(p):
     """Validate the allocator options of every row of p.scenarios_df before anything runs.
 
@@ -948,6 +968,11 @@ def check_scenario_allocation_options(p):
     own correspondence files and against its baseline row's base year. Two projection rows that write the same scenario directory must have
     the same allocation settings. calibration_allocation_method may only be blank or change_matrix."""
     check_calibration_allocation_method(p)
+    if scenarios_name_a_history_file(p.scenarios_df) and getattr(p, 'history_paths_checked_for', None) != p.scenario_definitions_path:
+        raise NameError(str(p.scenario_definitions_path) + ' names a history file but was loaded with hb.initialize_scenarios, which resolves '
+                        'row 0\'s paths with p.get_path and may download a missing one. Load it with '
+                        'seals_initialize_project.initialize_scenarios(p, p.scenario_definitions_filename), which checks every history path '
+                        'on local disk first.')
     columns = [name for name in ALLOCATION_OPTION_DEFAULTS if name in p.scenarios_df.columns]
     settings_by_directory = {}
     for position, (_, row) in enumerate(p.scenarios_df.iterrows()):
