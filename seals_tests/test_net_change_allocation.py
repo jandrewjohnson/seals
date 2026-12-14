@@ -387,7 +387,8 @@ def test_unknown_layer_types_raise(square):
         allocate([1, -1, 0, 0], lulc, layers, types=np.array([2, 2, 2, 3]))
 
 
-# Experimental prior-based rules: 'controlled_proportional_repaired' (arm B) and 'historical_repaired' (arm C).
+# Experimental prior-based rules: 'proportional_controlled' (arm B) and 'historical_controlled' (arm C). Tests below that call them by their
+# earlier names, 'controlled_proportional_repaired' and 'historical_repaired', also cover those names as aliases.
 # The old rules (arm A) are left as they are, so these tests compare B and C with each other and only label differences from A.
 
 PRIOR_RULES = list(seals_utils.PRIOR_FROM_TO_RULES)
@@ -771,7 +772,7 @@ def assert_refusal_reported(report, request, status):
 def test_a_refused_cell_reports_every_nonzero_request_unmet_even_within_one_cell(rule, forbidden, signed_ha):
     # Class 1 may become nothing that gains, so the cell is refused. Every request is within the one-hectare tolerance of a cell.
     lulc, layers = four_class_square(forbidden)
-    projected, report, diagnostics = allocate_with(signed_ha, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_repaired' else None)
+    projected, report, diagnostics = allocate_with(signed_ha, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_controlled' else None)
     assert np.array_equal(projected, lulc)
     assert_refusal_reported(report, signed_ha, diagnostics[0]['status'])
 
@@ -782,7 +783,7 @@ def test_a_count_infeasible_refusal_is_reported_when_requests_are_within_the_lar
     ha = np.ones(lulc.shape)
     ha[7, 7] = 2.0
     request = [-1.5, -1.5, 1.5, 1.5]
-    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_repaired' else None, ha=ha)
+    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_controlled' else None, ha=ha)
     assert diagnostics[0]['status'].startswith('refused: count margins infeasible')
     assert np.array_equal(projected, lulc)
     assert_refusal_reported(report, request, diagnostics[0]['status'])
@@ -795,7 +796,7 @@ def test_a_refusal_in_a_later_pass_leaves_the_cell_unchanged_and_reported(rule):
     ha = np.array([[3., 1, 1, 1], [2, 1, 3, 3], [3, 3, 1, 1], [1, 3, 3, 1]])
     layers = layers_allowing(lulc, 4, [(2, 4), (1, 4), (2, 3)])
     request = [1.25, -3.75, -2.25, 4.75]
-    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_repaired' else None, ha=ha)
+    projected, report, diagnostics = allocate_with(request, lulc, layers, rule, np.ones((4, 4)) if rule == 'historical_controlled' else None, ha=ha)
     passes = diagnostics[0]['passes']
     assert len(passes) == 2 and passes[0]['placed_cells'] == 3
     assert passes[1]['loss_cells'].tolist() == [0, 2, 1, 0] and passes[1]['gain_cells'].tolist() == [1, 0, 0, 2]

@@ -133,6 +133,13 @@ def seals(p):
             # 'C:/Users/jajohns/Files/gtap_invest/projects/ngfs/ngfs_pnas/intermediate/seals/stitched_lulc_simplified_scenarios/lulc_esa_seals7_ssp2_rcp45_ngfs-remind-magpie_baseline_ignore_dependencies_2050.tif'
             # 'C:/Users/jajohns/Files/gtap_invest/projects/ngfs/ngfs_pnas/intermediate/seals/stitched_lulc_simplified_scenarios/lulc_esa_seals7_ssp2_rcp45_ngfs-remind-magpie_baseline_ignore_dependencies_2050.tif'
         if skip_all:
+            # Every stitched map exists. Each is kept only if it was made with the allocation settings its row carries now.
+            for index, row in p.scenarios_df.iterrows():
+                seals_utils.assign_df_row_to_object_attributes(p, row)
+                if p.scenario_type != 'baseline':
+                    for year in p.seals_years:
+                        year_dir = os.path.join(getattr(p, 'allocations_dir', os.path.join(p.cur_dir, 'allocations')), p.exogenous_label, p.climate_label, p.model_label, p.counterfactual_label, str(year))
+                        seals_utils.check_allocation_provenance(p, year_dir, True, ' in seals for ' + str(year))
             p.skip_children = True
         else:
             p.skip_children = False

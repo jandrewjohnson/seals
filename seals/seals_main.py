@@ -2285,6 +2285,11 @@ def allocation_zones(p):
 
         hb.log('Length of iterator after removing non-changing zones:', len(fine_blocks_list))
 
+        # The allocation settings are checked before any tile is kept by file name: a tile made with other settings is never reused.
+        tile_name = 'lulc_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + p.exogenous_label + '_' + p.climate_label + '_' + p.model_label + '_' + p.counterfactual_label + '_' + str(p.year) + '.tif'
+        tile_exists = [hb.path_exists(os.path.join(p.cur_dir, str(block[0]) + '_' + str(block[1]), 'allocation', tile_name)) for block in global_processing_blocks_list]
+        seals_utils.check_allocation_provenance(p, os.path.dirname(p.cur_dir), any(tile_exists), ' in allocation_zones for ' + str(p.year))
+
         # Remove from iterator lists that have already been computed.
         old_fine_blocks_list = fine_blocks_list
         old_coarse_blocks_list = coarse_blocks_list
@@ -2300,9 +2305,7 @@ def allocation_zones(p):
         global_processing_blocks_list = []
 
         for c, fine_block in enumerate(old_global_processing_blocks_list):
-            tile_dir = str(fine_block[0]) + '_' + str(fine_block[1])
-            expected_path = os.path.join(p.cur_dir, tile_dir, 'allocation', 'lulc_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + p.exogenous_label + '_' + p.climate_label + '_' + p.model_label + '_' + p.counterfactual_label + '_' + str(p.year) + '.tif')
-            if not hb.path_exists(expected_path):
+            if not tile_exists[c]:
                 fine_blocks_list.append(old_fine_blocks_list[c])
                 coarse_blocks_list.append(old_coarse_blocks_list[c])
                 processing_blocks_list.append(old_processing_blocks_list[c])
@@ -2883,10 +2886,13 @@ def allocation(passed_p=None):
             if allocation_method == 'net_change':
                 # Net gains and net losses are placed together, with the allocator calibration uses. It ignores allow_contracting.
                 report_path = os.path.join(p.cur_dir, 'net_change_allocation_report.csv')
+                # historical_controlled takes the row's history file, validated against this run's changing classes, and its smoothing weight.
+                history_ha, _ = seals_utils.historical_transitions_for(p, options)
+                numerics = None if history_ha is None else {'alpha': options['historical_proportional_smoothing']}
                 lulc_projected_array, output_change_arrays, change_happened = seals_utils.allocate_net_change_for_tile(
                     projected_coarse_change_3d, lulc_baseline_array, spatial_layers_3d, generation_best_parameters, spatial_layer_function_types_1d,
                     valid_mask_array, changing_class_indices_array, p.changing_class_labels, hectares_per_grid_cell, options['net_change_from_to_rule'],
-                    report_path)
+                    report_path, history_ha=history_ha, numerics=numerics)
             elif allocation_method != 'gridded':
                 raise NameError('allocation_method must be gridded or net_change, not ' + str(allocation_method))
             else:
@@ -3010,6 +3016,10 @@ def stitched_lulc_simplified_scenarios(p):
 
 
                     p.lulc_projected_stitched_path = os.path.join(p.cur_dir, stitched_output_name + '.tif')
+
+                    # A stitched map, or the tiles it is stitched from, made with other allocation settings is never reused.
+                    if hb.path_exists(p.lulc_projected_stitched_path) or os.path.isdir(os.path.join(target_dir, 'allocation_zones')):
+                        seals_utils.check_allocation_provenance(p, target_dir, True, ' in stitched_lulc_simplified_scenarios for ' + str(year))
 
                     if not hb.path_exists(p.lulc_projected_stitched_path):
                         # Walking the allocation zones is minutes per map on a shared filesystem; it is
