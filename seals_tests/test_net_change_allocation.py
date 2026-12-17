@@ -515,6 +515,32 @@ def test_a_near_boundary_hectare_split_is_refused_as_a_numerical_failure_not_pla
     assert np.array_equal(projected, lulc) and (report.reason[~report.met] == record['status']).all()
 
 
+def test_a_request_only_unseen_pairs_could_meet_is_refused_as_infeasible_at_weight_zero():
+    # History only ever sent classes 1 and 2 to class 3, which gains 2 ha. Class 4's 2 ha would need a pair it never saw.
+    lulc, layers = four_class_square()
+    history = np.zeros((4, 4))
+    history[[0, 1], 2] = 1.0
+    request = [-2.0, -2.0, 2.0, 2.0]
+    projected, report, diagnostics = allocate_with(request, lulc, layers, 'historical_joint_rounding', history, numerics={'alpha': 0.0})
+    status = diagnostics[0]['status']
+    assert status.startswith('refused: hectare margins infeasible on historical prior support: no flow meets the margins') and 'short by 2)' in status
+    assert np.array_equal(projected, lulc)
+    assert_refusal_reported(report, request, status)
+    smoothed, report, _ = allocate_with(request, lulc, layers, 'historical_joint_rounding', history)
+    assert report.met.all() and not np.array_equal(smoothed, lulc)
+
+
+def test_whole_cells_only_unseen_pairs_could_meet_are_infeasible_and_a_slow_fit_is_not():
+    support = np.array([[False, False, True, True], [False, False, True, True], [False] * 4, [False] * 4])
+    loss, gain = np.array([2, 2, 0, 0]), np.array([0, 0, 2, 2])
+    unseen = np.where(support, [0.0, 0.0, 1.0, 0.0], 0.0)
+    cells, info = seals_utils.preferred_flows_from_prior(unseen, loss, gain, support, seals_utils.PRIOR_SHARE_NUMERICS)
+    assert cells is None and info['status'].startswith('count margins infeasible on historical prior support: no flow meets the margins')
+    uneven = np.where(support, [[0, 0, 1.0, 1e-3], [0, 0, 1.0, 1.0], [0] * 4, [0] * 4], 0.0)
+    cells, info = seals_utils.preferred_flows_from_prior(uneven, loss, gain, support, dict(seals_utils.PRIOR_SHARE_NUMERICS, max_iterations=1))
+    assert cells is None and info['status'].startswith('numerical failure: count fit did not converge')
+
+
 def test_count_margins_keep_a_one_cell_edge_at_any_total():
     for total in (10, 10 ** 6, 10 ** 12):
         feasibility = seals_utils.support_feasibility(np.array([1, total], np.int64), np.array([total, 1], np.int64), np.ones((2, 2), bool))

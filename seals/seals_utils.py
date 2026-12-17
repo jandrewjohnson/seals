@@ -3924,6 +3924,15 @@ def fit_to_margins(prior, row, column, support, tolerance, max_iterations=PRIOR_
             return fitted * total, iteration, float(residual), True
     return fitted * total, max_iterations, float(residual), False
 
+def infeasible_on_prior(prior, row, column, support, equal_total_tolerance):
+    """Why no scaling of the prior can meet the margins, or '' where that is not shown.
+
+    Scaling never fills a pair whose prior is zero, such as a pair the history never saw at a proportional weight of 0. The margins can then be met on
+    the pair support and still be out of reach. Only an exact support check on the pairs with a positive prior is taken as proof.
+    """
+    feasibility = support_feasibility(row, column, support & (prior > 0), equal_total_tolerance)
+    return feasibility['detail'] if feasibility['status'] == 'infeasible' else ''
+
 def can_complete_rounding(rows, columns, candidates, n_columns):
     """Whether one more cell on some of the candidate pairs, at most one each, can make up exactly the rows and columns still owed."""
     if rows.sum() != columns.sum() or np.any(rows < 0) or np.any(columns < 0):
@@ -4006,7 +4015,9 @@ def preferred_flows_from_prior(prior, loss_cells, gain_cells, support, numerics)
                                                              numerics['fit_tolerance_counts'], numerics['max_iterations'])
     info.update({'fit_iterations_counts': iterations, 'fit_residual_counts': residual})
     if not converged:
-        info['status'] = 'numerical failure: count fit did not converge (residual %.3g cells after %d iterations)' % (residual, iterations)
+        impossible = infeasible_on_prior(prior, loss_cells, gain_cells, support, 0)
+        info['status'] = ('count margins infeasible on historical prior support: ' + impossible if impossible else
+                          'numerical failure: count fit did not converge (residual %.3g cells after %d iterations)' % (residual, iterations))
         return None, info
     cells, rounding = round_to_margins(fitted, loss_cells, gain_cells, feasibility['reduced_support'], numerics['snap_tolerance'])
     info['rounding'] = rounding
@@ -4134,7 +4145,10 @@ def place_net_change_in_cell(request, start, layers, coefficients, layer_types, 
             record.update({'hectare_fit': fitted, 'hectare_fit_iterations': iterations, 'hectare_fit_residual_ha': residual, 'hectare_fit_gain_ha': fit_gain,
                            'hectare_fit_gap_to_working_ha': float(gap)})
             if not converged:
-                record['status'] = 'refused: numerical failure: hectare fit did not converge (residual %.3g ha after %d iterations)' % (residual, iterations)
+                impossible = infeasible_on_prior(prior, loss, fit_gain, support, numerics['equal_total_tolerance'])
+                record['status'] = 'refused: ' + (
+                    'hectare margins infeasible on historical prior support: ' + impossible if impossible else
+                    'numerical failure: hectare fit did not converge (residual %.3g ha after %d iterations)' % (residual, iterations))
                 return start, False
         else:
             # Unequal only within one cell's area, which the inherited rule leaves as it is. The hectare fit is a diagnostic, so it is not run.

@@ -120,7 +120,9 @@ donor's share is
 
 - `w = 1` gives the `proportional_joint_rounding` map. `w = 0` uses history
   alone, so a pair history never saw stays at zero and refusals become more
-  likely. Smoothing keeps every allowed pair slightly possible.
+  likely. A request that cannot be met without such a pair is refused as
+  `infeasible on historical prior support`. Smoothing keeps every allowed pair
+  slightly possible.
 - `0.05` is a provisional default. It has not been calibrated or validated
   against observed change, and is not a recommended optimum.
 - A donor with no historical hectares to any current receiver takes the
@@ -181,9 +183,10 @@ runs and names the file, row and accepted values on any refusal.
   uses coefficients fitted for another allocator, and a comparison of
   allocators runs them all on the same frozen coefficients. It is not a
   calibration matched to each allocator.
-- The joint-rounding rules are experimental. They pass synthetic tests from this
-  CSV to the maps but have not been evaluated against observed land-cover
-  change.
+- The joint-rounding rules are experimental. On six 4 by 4 degree development
+  blocks (ESA CCI, observed net change 2015 to 2020), with the default smoothing
+  they met the requested hectares as closely as `proportional` and placed change
+  on the right pixels no better. They have not been tested elsewhere.
 
 **Example.** A complete CSV comparing three allocators for Rwanda in 2030 on
 the same inputs, with no history file needed. Each variant has its own
