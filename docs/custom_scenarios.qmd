@@ -51,8 +51,162 @@ Values in the Example column are taken from the shipped `standard_scenarios.csv`
 
 Paths are **ref_paths**: relative locations resolved by `p.get_path()`, which
 searches the project `input/` dir, then `base_data`, then the cloud bucket,
-downloading if needed. Always write them with **forward slashes**, on every
+downloading if needed. `historical_transitions_source` is not a ref_path: it is the
+filepath of a local CSV, never downloaded (see below). Always write them with **forward slashes**, on every
 platform.
+
+### Optional allocator columns
+
+These columns choose how a scenario row turns its coarse net changes into a
+fine map. A CSV without them, or a row that leaves them blank, allocates as
+SEALS always has (`gridded`).
+
+| Column | Values | Meaning | Blank or absent | Required with | Refused with |
+|---|---|---|---|---|---|
+| `allocation_method` | `gridded`, `net_change` | how coarse net changes become pixels (table below) | `gridded` | | |
+| `net_change_from_to_rule` | `proportional`, `proportional_capacity`, `proportional_joint_rounding`, `historical_joint_rounding` | which shrinking class gives to which growing class (table below); ignored with `gridded` | none | `net_change` | |
+| `historical_transitions_source` | filepath of a local CSV | your record of past gross transitions (format below) | none | `historical_joint_rounding` | any other rule |
+| `historical_proportional_smoothing` | number in [0, 1] | weight of the proportional shares mixed into the historical shares | `0.05` | | any rule but `historical_joint_rounding` |
+| `whole_pixel_rounding_experimental` | `True`/`False`, `1`/`0` | experimental regional rounding of budgets to whole pixels; acts only with `net_change` | `False` | | |
+| `regional_targets_must_be_met` | `True`/`False`, `1`/`0` | stop the run where a region misses a class target by more than one pixel | `False` | | |
+
+**Methods** (`allocation_method`):
+
+| Value | Also accepted | What it does |
+|---|---|---|
+| `gridded` | | Places only the gains: pixels are ranked by suitability for each growing class, and whatever class was there loses the pixel. A class can lose land it was not asked to lose. |
+| `net_change` | `donor_to_recipient` | Places gains and losses together: only classes asked to shrink give pixels, only classes asked to grow take them, and a class with a zero request keeps every pixel. A from-to rule decides who gives to whom. |
+
+**From-to rules** (`net_change_from_to_rule`). Net requests fix how much each
+class gives and takes, not who gives to whom. The rule decides that split in
+whole pixels for each coarse cell, and the pixels are then chosen by the
+allocator calibration uses.
+
+| Value | Also accepted | Starting shares | Rounding to whole pixels | Capacity adjustment | If the split cannot be placed | Status |
+|---|---|---|---|---|---|---|
+| `proportional` | `proportional_unadjusted` | each donor gives in proportion to each receiver's gain | largest remainders | no | places what it can, reports the rest | tested |
+| `proportional_capacity` | `proportional_repaired`, `proportional_group_adjusted` | as `proportional` | largest remainders | yes | places what it can, reports the rest | tested |
+| `proportional_joint_rounding` | `proportional_controlled`, `controlled_proportional_repaired` | proportional shares on allowed pairs, fitted to pixel totals | joint | yes | leaves the coarse cell unchanged (`refused:`) | experimental |
+| `historical_joint_rounding` | `historical_controlled`, `historical_repaired` | from your history file, smoothed | joint | yes | leaves the coarse cell unchanged (`refused:`) | experimental |
+
+- **Proportional** means in proportion to the receivers' gains, never an
+  equal split.
+- **Capacity adjustment** (`_capacity` and both `_joint_rounding` rules):
+  some pixels may not become some classes. The donor-to-receiver split is
+  moved as little as needed to match the pixels each pair can actually
+  supply, so the most pixels can be placed. Class totals do not change. This
+  respects which pixels may become which class. It is not designed to make
+  the map more accurate, and the synthetic tests show no gain in accuracy.
+  That is not evidence either way for real data.
+- **Joint rounding** (`_joint_rounding`): the donor-by-receiver counts are
+  rounded to whole pixels together, so each donor's pixel total and each
+  receiver's pixel total are kept, and every pair gets the floor or the
+  ceiling of its share. This holds for the counts before the capacity
+  adjustment, which may then move them. It does not mean exact hectares, and
+  it is not a claim of better prediction.
+- The two joint-rounding rules never fall back to another rule. Where no
+  split fits, the coarse cell is left unchanged and every class with a
+  nonzero request there is reported as not met, with a reason starting
+  `refused:`.
+- Every spelling in a row of this table gives the same maps and the same
+  provenance, and maps recorded under an older spelling are reused.
+
+**Historical shares.** `historical_joint_rounding` sets each donor's starting
+shares from your history file: its historical hectares to each of its current
+receivers, renormalized. With w = `historical_proportional_smoothing`, each
+donor's share is
+
+  share = (1 − w) × historical share + w × proportional share
+
+- `w = 1` gives the `proportional_joint_rounding` map. `w = 0` uses history
+  alone, so a pair history never saw stays at zero and refusals become more
+  likely. A request that cannot be met without such a pair is refused as
+  `infeasible on historical prior support`. Smoothing keeps every allowed pair
+  slightly possible.
+- `0.05` is a provisional default. It has not been calibrated or validated
+  against observed change, and is not a recommended optimum.
+- A donor with no historical hectares to any current receiver takes the
+  proportional shares and is listed in the allocation diagnostics.
+- The history sets only the starting split. The capacity adjustment may
+  move away from it.
+
+**The history file.** SEALS does not ship or create a history file.
+`historical_transitions_source` is the filepath of a CSV that you supply or
+prepare from observed land-cover maps: actual gross hectares that went from
+each class to each other class over a past window. Give an absolute path or a
+path relative to the project `input/` or `intermediate/` directory,
+`input_template/` or `base_data`. SEALS looks for it only there, on local
+disk, and never downloads it. The column is deliberately not named `*_path`,
+so the scenarios loader never resolves it against the cloud bucket.
+
+| Column | Content |
+|---|---|
+| `src_id`, `dst_id` | changing-class ids of the row's own correspondence (seals7: 1 urban, 2 cropland, 3 grassland, 4 forest, 5 othernat; 6 water and 7 other never change) |
+| `src_label`, `dst_label` | their labels in that correspondence |
+| `gross_ha` | gross hectares from `src` to `dst`, not net of the reverse; finite and ≥ 0 |
+| `window_start_year`, `window_end_year` | the observed window, the same on every row; `start < end <=` the baseline row's `key_base_year` |
+| `source_label` | where the numbers come from, the same on every row |
+
+Pairs not listed are 0. A file with unknown or non-changing ids, labels that
+do not match, duplicate pairs, same-class rows, extra or missing columns, or a
+window after the base year stops the run before it starts.
+
+**Loading the CSV.** Load the scenarios CSV with `hb.initialize_scenarios`
+as usual. `initialize_project` then checks every row's history file
+locally. A `historical_transitions_path` column, a name used only during
+development and never released, is refused with a message to rename it.
+
+**Rows and refusals.** A column the CSV has is authoritative for every row,
+and a blank cell takes the default. A row that selects `net_change` in the
+CSV must give its rule in the same CSV. Two projection rows that write the
+same scenario directory (same exogenous, climate, model and counterfactual
+labels) must have the same settings: give each variant its own
+`counterfactual_label`. All rows must share one class scheme: their
+correspondence files must give the same changing classes, because every task
+runs with the first row's classes. `initialize_project` checks every row before anything
+runs and names the file, row and accepted values on any refusal.
+
+**What to know before using the results:**
+
+- Pixels on the geographic grid SEALS writes differ in area, so hectare
+  targets are met in whole pixels. A class is reported **met** when it is
+  within one pixel's area of its request. `net_change_allocation_report.csv`
+  (one per tile) gives the requested, final and residual hectares of every
+  coarse cell and class against the original request.
+- Map file names do not name the allocator. `allocation_provenance.json` in
+  each scenario-year allocation directory records the settings. Maps made
+  with other settings are refused, not reused: use a fresh project directory
+  or delete that scenario's allocation outputs. Maps with no record are reused
+  only for `gridded`.
+- Projection-matched calibration (`calibration_allocation_method =
+  projection`, below) supports only `gridded`. A `net_change` run therefore
+  uses coefficients fitted for another allocator, and a comparison of
+  allocators runs them all on the same frozen coefficients. It is not a
+  calibration matched to each allocator.
+- The joint-rounding rules are experimental. On six 4 by 4 degree development
+  blocks (ESA CCI, observed net change 2015 to 2020), with the default smoothing
+  they met the requested hectares as closely as `proportional` and placed change
+  on the right pixels no better. They have not been tested elsewhere.
+
+**Example.** A complete CSV comparing three allocators for Rwanda in 2030 on
+the same inputs, with no history file needed. Each variant has its own
+`counterfactual_label`, so each writes its own maps.
+
+```csv
+scenario_label,scenario_type,aoi,exogenous_label,climate_label,model_label,counterfactual_label,years,baseline_reference_label,base_years,key_base_year,comparison_counterfactual_labels,time_dim_adjustment,coarse_projections_input_path,lulc_src_label,lulc_simplification_label,lulc_correspondence_path,coarse_src_label,coarse_simplification_label,coarse_correspondence_path,lc_class_varname,dimensions,calibration_parameters_source,base_year_lulc_path,regional_projections_input_path,regions_vector_path,regions_column_label,additional_protected_class_labels,allocation_method,net_change_from_to_rule,historical_transitions_source,historical_proportional_smoothing
+baseline_luh2-message,baseline,RWA,baseline,rcp45,luh2-message,,2017,,2017,2017,,add2015,luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc,esa,seals7,seals/default_inputs/esa_seals7_correspondence.csv,luh2-14,seals7,seals/default_inputs/luh2-14_seals7_correspondence.csv,all_variables,time,seals/default_inputs/default_global_coefficients.csv,lulc/esa/lulc_esa_2017.tif,,cartographic/ee/ee_r264_correspondence.gpkg,ee_r264_label,,,,,
+ssp2_rcp45_luh2-message_bau,bau,RWA,ssp2,rcp45,luh2-message,bau,2030,baseline_luh2-message,2017,2017,,add2015,luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc,esa,seals7,seals/default_inputs/esa_seals7_correspondence.csv,luh2-14,seals7,seals/default_inputs/luh2-14_seals7_correspondence.csv,all_variables,time,seals/default_inputs/default_global_coefficients.csv,lulc/esa/lulc_esa_2017.tif,,cartographic/ee/ee_r264_correspondence.gpkg,ee_r264_label,,,,,
+ssp2_rcp45_luh2-message_bau_capacity,bau,RWA,ssp2,rcp45,luh2-message,bau_capacity,2030,baseline_luh2-message,2017,2017,,add2015,luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc,esa,seals7,seals/default_inputs/esa_seals7_correspondence.csv,luh2-14,seals7,seals/default_inputs/luh2-14_seals7_correspondence.csv,all_variables,time,seals/default_inputs/default_global_coefficients.csv,lulc/esa/lulc_esa_2017.tif,,cartographic/ee/ee_r264_correspondence.gpkg,ee_r264_label,,net_change,proportional_capacity,,
+ssp2_rcp45_luh2-message_bau_jointround,bau,RWA,ssp2,rcp45,luh2-message,bau_jointround,2030,baseline_luh2-message,2017,2017,,add2015,luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc,esa,seals7,seals/default_inputs/esa_seals7_correspondence.csv,luh2-14,seals7,seals/default_inputs/luh2-14_seals7_correspondence.csv,all_variables,time,seals/default_inputs/default_global_coefficients.csv,lulc/esa/lulc_esa_2017.tif,,cartographic/ee/ee_r264_correspondence.gpkg,ee_r264_label,,net_change,proportional_joint_rounding,,
+```
+
+To add the historical rule, append a row like this one. It runs only once the
+named history file exists: SEALS does not ship one, and the path below is a
+name for a file you prepare from observed maps, not a file that exists.
+
+```csv
+ssp2_rcp45_luh2-message_bau_history,bau,RWA,ssp2,rcp45,luh2-message,bau_history,2030,baseline_luh2-message,2017,2017,,add2015,luh2/raw_data/rcp45_ssp2/multiple-states_input4mips_landstate_scenariomip_uofmd-message-ssp245-2-1-f_gn_2015-2100.nc,esa,seals7,seals/default_inputs/esa_seals7_correspondence.csv,luh2-14,seals7,seals/default_inputs/luh2-14_seals7_correspondence.csv,all_variables,time,seals/default_inputs/default_global_coefficients.csv,lulc/esa/lulc_esa_2017.tif,,cartographic/ee/ee_r264_correspondence.gpkg,ee_r264_label,,net_change,historical_joint_rounding,histories/rwa_esa_2005_2015_gross_transitions.csv,0.05
+```
 
 ### Calibration allocation method (optional)
 

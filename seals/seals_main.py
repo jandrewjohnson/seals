@@ -1587,10 +1587,21 @@ def allocations(p):
         p.iterator_replacements['projected_coarse_change_dir'] = []
         p.iterator_replacements['cur_dir_parent_dir'] = []
 
-
+        # Each child gets its own row's allocator options. Without these replacements every child inherited whatever the last row scanned
+        # here left on p. An option the CSV has no column for is never written by a row, so every child gets the value p carries.
+        for name in seals_utils.ALLOCATION_OPTION_DEFAULTS:
+            p.iterator_replacements[name] = []
+        # Each child also gets its own row's year lists. The audit and the budget routing find earlier years' maps through them, so a list
+        # left on p by the last row scanned (a baseline row's base year, say) hid this year's map and read the change as zero.
+        p.iterator_replacements['years'] = []
+        if hasattr(p, 'seals_years'):
+            p.iterator_replacements['seals_years'] = []
+        # The base year a history window must end by is the referenced baseline row's, the year initialize_project checked it against.
+        p.iterator_replacements['history_baseline_year'] = []
 
         for index, row in p.scenarios_df.iterrows():
             seals_utils.assign_df_row_to_object_attributes(p, row)
+            row_allocation_options = seals_utils.allocation_options(p, ' in scenarios row with index ' + str(index) + ' (' + str(p.counterfactual_label) + ')')
 
             # HACK Seals_years, cannot use typical hack here cause has both
             # if hasattr(p, 'seals_years'):
@@ -1661,6 +1672,8 @@ def allocations(p):
                     p.iterator_replacements['model_label'].append(p.model_label)
                     p.iterator_replacements['counterfactual_label'].append(p.counterfactual_label)
                     p.iterator_replacements['key_base_year'].append(p.key_base_year)
+                    p.iterator_replacements['history_baseline_year'].append(
+                        seals_utils.scenario_baseline_year(p, row) if seals_utils.uses_history(row_allocation_options) else None)
                     if hasattr(p, 'seals_key_base_year'):
                         p.iterator_replacements['seals_key_base_year'].append(p.seals_key_base_year[0])
 
@@ -1701,6 +1714,11 @@ def allocations(p):
 
                     p.iterator_replacements['projected_coarse_change_dir'].append(projected_coarse_change_dir)
                     p.iterator_replacements['cur_dir_parent_dir'].append(os.path.join(p.cur_dir, p.exogenous_label, p.climate_label, p.model_label, p.counterfactual_label, str(year)))
+                    for name, value in row_allocation_options.items():
+                        p.iterator_replacements[name].append(value)
+                    p.iterator_replacements['years'].append(list(p.years))
+                    if hasattr(p, 'seals_years'):
+                        p.iterator_replacements['seals_years'].append(list(p.seals_years))
 
 
 
@@ -1735,7 +1753,8 @@ def regional_demand_feasibility(p):
     a task under a plain task only once: allocation_zones under it would then allocate every year in the first year's
     directory. Under an iterator each child gets the year's directory again on every iteration.
     """
-    p.iterator_replacements = {'cur_dir_parent_dir': [p.cur_dir_parent_dir]}
+    # regional_year_dir keeps the year's directory for regional_transitions: the allocation_zones iterator leaves cur_dir_parent_dir at its last zone.
+    p.iterator_replacements = {'cur_dir_parent_dir': [p.cur_dir_parent_dir], 'regional_year_dir': [p.cur_dir_parent_dir]}
     p.regional_demand_feasibility_path = os.path.join(p.cur_dir, 'regional_demand_feasibility.csv')
     if not p.run_this:
         return p
@@ -1760,13 +1779,7 @@ def regional_demand_feasibility(p):
     if missing:
         raise NameError('regional_demand_feasibility cannot check ' + str(p.year) + ' without: ' + ', '.join(missing))
 
-    coefficients_df = seals_utils.prepare_allocation_coefficients(p, pd.read_csv(calibration_path), calibration_path)
-    layer_names, layer_paths, layer_coefficients = seals_utils.feasibility_constraint_layers(coefficients_df, p.changing_class_labels)
-    possible_dirs = [p.intermediate_dir, p.fine_processed_inputs_dir, p.input_dir, p.base_data_dir]
-    layer_paths = [p.get_path(path, possible_dirs=possible_dirs) for path in layer_paths]
-    missing = [path for path in layer_paths if not hb.path_exists(path)]
-    if missing:
-        raise NameError('regional_demand_feasibility cannot check ' + str(p.year) + ' without the constraint layers: ' + ', '.join(missing))
+    layer_names, layer_paths, layer_coefficients = seals_utils.placement_constraint_layers(p, calibration_path, 'regional_demand_feasibility')
 
     tiles = seals_utils.earlier_allocation_tiles(scenario_dir, tile_name, earlier_years, None if first_year else p.previous_year)
 
@@ -1831,6 +1844,173 @@ def regional_demand_feasibility(p):
     hb.log('regional_demand_feasibility: every region of ' + str(p.year) + ' has the land it asks for (necessary, not sufficient).')
     return p
 
+def adjacent_coarse_budgets(p):
+    """Move the part of each coarse cell's budget that the cell cannot hold to nearby cells of its region.
+
+    Opt-in: register it under regional_demand_feasibility before allocation_zones. When it runs, allocation_zones reads
+    the routed budgets (p.projected_coarse_change_dir points here); when it is skipped, allocation reads the coarse
+    budgets as given. Regional totals are unchanged and no donor rule is added.
+
+    On the year's accepted starting map (base-year map plus earlier years' tiles, earlier changes locked by the previous
+    year's cumulative_change_happened) and under the allocator's own placement constraints (the multiplicative layers of
+    the coefficient table as allocation_zones prepares them, so protected and non-changing classes and scenario masks
+    included) it sums, per coarse cell, each class's losable stock (pixels some class the region asks to gain may take)
+    and the land each gaining class may take. It then calls seals_utils.route_signed_budgets_to_adjacent_cells: a class
+    cannot lose more in a cell than its losable stock, a cell cannot gain more than it loses, and the excess moves ring
+    by ring to cells of the same region, losses weighted by where the losable stock is and gains by
+    p.adjacent_gain_weight_paths (label -> coarse raster, for example a LuccME preference; uniform when not given).
+    Gains are kept and moved only where their class may take land and within the land any gaining class may take, so a
+    gain its own cell cannot take goes to a cell of the region that can. The routed gains are checked against both again
+    afterwards. These are necessary conditions only: no joint assignment of pixels to
+    competing gainers is solved, and the allocator still takes losses by rank.
+
+    Experimental, only with allocation_method net_change and p.whole_pixel_rounding_experimental: the routed budgets are then
+    rounded to whole pixels per region by seals_utils.round_budgets_to_whole_pixels, because that allocator places whole pixels
+    and accepts each cell within one, so sub-pixel budgets can be met in every cell and lost in the region. The rounding uses
+    each cell's mean pixel, so it does not conserve realized hectares where the changed pixels differ from that mean; the
+    regional audit judges the maps. The table gives both totals.
+
+    Writes one routed raster per class, named as allocation expects, and adjacent_coarse_budgets.csv per region and
+    class: coarse input, routed budget, gain and loss left unplaced, and gain above the land the class may take in its
+    cells. Raises, after writing the table, if anything is left unplaced or above that land: demand is never shrunk.
+    The outputs are reused only while every input and setting is unchanged.
+    """
+    p.unrouted_coarse_change_dir = getattr(p, 'unrouted_coarse_change_dir', None) or p.projected_coarse_change_dir
+    p.adjacent_coarse_budgets_path = os.path.join(p.cur_dir, 'adjacent_coarse_budgets.csv')
+    if not p.run_this:
+        return p
+    if not getattr(p, 'regional_projections_input_path', None):
+        hb.log('adjacent_coarse_budgets: no regional projections for this scenario, so the coarse budgets are used as given.')
+        return p
+    unrouted = p.unrouted_coarse_change_dir
+    p.projected_coarse_change_dir = unrouted
+    change_paths = seals_utils.projected_coarse_change_paths(p)
+    routed_paths = [os.path.join(p.cur_dir, os.path.basename(path)) for path in change_paths]
+    lulc_path = p.lulc_simplified_paths[p.key_base_year]
+    region_ids_path = os.path.join(p.regional_change_dir, 'region_ids.tif')
+    weight_paths = getattr(p, 'adjacent_gain_weight_paths', None) or {}
+    years = [int(y) for y in (p.seals_years if hasattr(p, 'seals_years') else p.years)]
+    scenario_dir = os.path.dirname(p.cur_dir_parent_dir)
+    tile_name = 'lulc_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + p.exogenous_label + '_' + p.climate_label + '_' + \
+        p.model_label + '_' + p.counterfactual_label + '_{}.tif'
+    first_year = int(p.previous_year) == int(p.key_base_year)
+    required = [lulc_path, p.aoi_ha_per_cell_fine_path, region_ids_path] + change_paths + list(weight_paths.values())
+    missing = [path for path in required if not hb.path_exists(path)]
+    if missing:
+        raise NameError('adjacent_coarse_budgets cannot route ' + str(p.year) + ' without: ' + ', '.join(missing))
+    calibration_path = seals_utils.resolve_calibration_parameters_path(p)
+    layer_names, layer_paths, layer_coefficients = seals_utils.placement_constraint_layers(p, calibration_path, 'adjacent_coarse_budgets')
+    tiles = seals_utils.earlier_allocation_tiles(scenario_dir, tile_name, [y for y in years if y < int(p.year)],
+                                                 None if first_year else p.previous_year)
+    labels = list(p.changing_class_labels)
+    sources = {'lulc': lulc_path, 'ha_fine': p.aoi_ha_per_cell_fine_path, 'region_ids': region_ids_path}
+    sources.update({'change_' + label: path for label, path in zip(labels, change_paths)})
+    sources.update({'gain_weight_' + label: path for label, path in weight_paths.items()})
+    sources.update({kind + '_' + str(k): path for k, (kind, path) in enumerate(tiles)})
+    sources['coefficients'] = calibration_path
+    sources.update({'layer_' + name: path for name, path in zip(layer_names, layer_paths)})
+    options = seals_utils.allocation_options(p, ' in adjacent_coarse_budgets for ' + str(p.year))
+    settings = {'year': int(p.year), 'class_ids': [int(i) for i in p.changing_class_indices], 'class_labels': labels,
+                'layer_names': layer_names, 'layer_coefficients': layer_coefficients.tolist(),
+                'neighborhood': getattr(p, 'adjacency_neighborhood', 'queen'),
+                'zero_weight_cells': getattr(p, 'adjacency_zero_weight_cells', 'after_positive'), 'tolerance_ha': 1e-6,
+                'whole_pixels': options['allocation_method'] == 'net_change' and options['whole_pixel_rounding_experimental']}
+    hb.create_directories(p.cur_dir)
+    provenance_path = os.path.join(p.cur_dir, 'adjacent_coarse_budgets_provenance.json')
+    reuse = seals_utils.reuse_outputs_if_inputs_unchanged('adjacent_coarse_budgets', provenance_path, routed_paths + [p.adjacent_coarse_budgets_path],
+                                                         sources, settings)
+    if not reuse:
+        ratio = seals_utils.check_fine_coarse_alignment(lulc_path, region_ids_path)
+        regions = hb.as_array(region_ids_path).astype(np.int64)
+        n_rows_coarse, n_cols_coarse = regions.shape
+        cells = np.arange(1, regions.size + 1).reshape(regions.shape)
+        signed = np.array([np.where(regions > 0, hb.as_array(path).astype(np.float64), 0.0) for path in change_paths])
+        grid = hb.get_raster_info_hb(lulc_path)
+        n_cols, n_rows = grid['raster_size']
+        windows = seals_utils.allocation_tile_windows(tiles, grid['geotransform'])
+        class_ids = settings['class_ids']
+        in_region = regions > 0
+        regional = np.array([np.bincount(regions[in_region], weights=signed[k][in_region], minlength=regions.max() + 1) for k in range(len(labels))])
+        gaining_by_cell = np.concatenate([np.zeros((len(labels), 1), bool), regional[:, regions.ravel()] > 0], axis=1)
+        capacity, counts = None, None
+        open_ha, open_pixels = np.zeros(regions.size + 1), np.zeros(regions.size + 1)
+        stripe = ratio * max(1, int(5e6 // max(1, n_cols * ratio)))
+        for row in range(0, n_rows, stripe):
+            height = min(stripe, n_rows - row)
+            lulc = hb.load_geotiff_chunk_by_cr_size(lulc_path, [0, row, n_cols, height]).astype(np.int64)
+            valid = lulc != p.lulc_ndv
+            locked = np.zeros(lulc.shape, dtype=bool)
+            seals_utils.paste_allocation_tiles(lulc, locked, row, windows)
+            ha = hb.load_geotiff_chunk_by_cr_size(p.aoi_ha_per_cell_fine_path, [0, row, n_cols, height]).astype(np.float64)
+            cell = np.repeat(np.repeat(cells[row // ratio:(row + height) // ratio], ratio, axis=0), ratio, axis=1)
+            layers = np.array([seals_utils.read_aligned_window(path, grid['geotransform'], 0, row, n_cols, height) for path in layer_paths], dtype=np.float64)
+            allowed = seals_utils.placement_allowed(layers, layer_coefficients) if len(layer_paths) else np.ones((len(class_ids),) + lulc.shape, bool)
+            part = seals_utils.regional_stock_capacity(lulc, valid, locked, ha, cell, class_ids, allowed, gaining_by_cell, regions.size)
+            capacity = part if capacity is None else {key: capacity[key] + part[key] for key in part}
+            if settings['whole_pixels']:
+                part = seals_utils.regional_stock_capacity(lulc, valid, locked, np.ones(ha.shape), cell, class_ids, allowed, gaining_by_cell, regions.size)
+                counts = part if counts is None else {key: counts[key] + part[key] for key in part}
+                movable = valid & ~locked
+                open_ha += np.bincount(cell[movable], weights=ha[movable], minlength=regions.size + 1)
+                open_pixels += np.bincount(cell[movable], minlength=regions.size + 1)
+        shape = (len(class_ids), n_rows_coarse, n_cols_coarse)
+        losable = capacity['losable'][:, 1:].reshape(shape)
+        receivable = capacity['receivable'][:, 1:].reshape(shape)
+        any_receivable = capacity['any_receivable'][1:].reshape(regions.shape)
+        gain_weights = np.array([hb.as_array(weight_paths[label]).astype(np.float64) if label in weight_paths else np.ones(regions.shape)
+                                 for label in labels])
+        routed = seals_utils.route_signed_budgets_to_adjacent_cells(signed, losable, regions, gain_weights, losable,
+                                                                    settings['neighborhood'], settings['zero_weight_cells'],
+                                                                    gain_class_capacity=receivable, gain_shared_capacity=any_receivable)
+        gains = np.maximum(routed['budgets'], 0.0)
+        beyond_class = np.maximum(gains - receivable, 0.0)
+        beyond_shared = np.maximum(gains.sum(axis=0) - any_receivable, 0.0)
+        written, whole = routed['budgets'], None
+        left_over = max(routed['unplaced_gain'].max(initial=0.0), routed['unplaced_loss'].max(initial=0.0), beyond_class.max(initial=0.0),
+                        beyond_shared.max(initial=0.0))
+        if settings['whole_pixels'] and left_over <= settings['tolerance_ha']:
+            # The net-change allocator places whole pixels per cell and accepts each cell within a pixel, so sub-pixel budgets are rounded
+            # here, per region, where the regional totals can be kept.
+            pixel_ha = np.divide(open_ha, open_pixels, out=np.zeros_like(open_ha), where=open_pixels > 0)[1:].reshape(regions.shape)
+            whole = seals_utils.round_budgets_to_whole_pixels(routed['budgets'], pixel_ha, regions, counts['losable'][:, 1:].reshape(shape),
+                                                              counts['receivable'][:, 1:].reshape(shape),
+                                                              counts['any_receivable'][1:].reshape(regions.shape), gain_weights)
+            written = whole['budgets']
+        for k, path in enumerate(routed_paths):
+            hb.save_array_as_geotiff(written[k], path, region_ids_path, data_type=7, ndv=-9999.0)
+        rows = []
+        for region_id in [int(i) for i in np.unique(regions) if i > 0]:
+            inside = regions == region_id
+            for k, label in enumerate(labels):
+                rows.append({'region_id': region_id, 'class_label': label, 'coarse_input_ha': float(signed[k][inside].sum()),
+                             'budget_ha': float(routed['budgets'][k][inside].sum()),
+                             'whole_pixel_budget_ha': float(written[k][inside].sum()) if whole is not None else np.nan,
+                             'whole_pixel_cells_changed': int((np.abs(written[k] - routed['budgets'][k]) > settings['tolerance_ha'])[inside].sum()),
+                             'unplaced_gain_ha': float(routed['unplaced_gain'][k][inside].sum()),
+                             'unplaced_loss_ha': float(routed['unplaced_loss'][k][inside].sum()),
+                             'gain_beyond_receivable_ha': float(beyond_class[k][inside].sum()),
+                             'region_gains_beyond_shared_land_ha': float(beyond_shared[inside].sum()),
+                             'cells_changed': int((np.abs(routed['budgets'][k] - signed[k]) > settings['tolerance_ha'])[inside].sum())})
+        pd.DataFrame(rows).to_csv(p.adjacent_coarse_budgets_path, encoding='utf-8-sig', index=False)
+        seals_utils.save_provenance(provenance_path, sources, settings)
+    table = pd.read_csv(p.adjacent_coarse_budgets_path, encoding='utf-8-sig')
+    tolerance = settings['tolerance_ha']
+    beyond = table[(table['gain_beyond_receivable_ha'] > tolerance) | (table['region_gains_beyond_shared_land_ha'] > tolerance)]
+    if len(beyond):
+        raise NameError('adjacent_coarse_budgets ' + str(p.year) + ': routed gains exceed the land the gaining classes may take in their cells, so '
+                        'nothing was allocated. ' + '; '.join('region %d %s %.6g ha above its land, region gains %.6g ha above the shared land'
+                                                              % (r.region_id, r.class_label, r.gain_beyond_receivable_ha, r.region_gains_beyond_shared_land_ha)
+                                                              for r in beyond.itertuples()) + '. Table: ' + p.adjacent_coarse_budgets_path)
+    left = table[(table['unplaced_gain_ha'] > tolerance) | (table['unplaced_loss_ha'] > tolerance)]
+    if len(left):
+        raise NameError('adjacent_coarse_budgets ' + str(p.year) + ': no cell of the region can take part of the budget, so nothing was allocated. '
+                        + '; '.join('region %d %s gain %.6g ha, loss %.6g ha unplaced' % (r.region_id, r.class_label, r.unplaced_gain_ha, r.unplaced_loss_ha)
+                                    for r in left.itertuples()) + '. Table: ' + p.adjacent_coarse_budgets_path)
+    p.projected_coarse_change_dir = p.cur_dir
+    # allocation_zones sets projected_coarse_change_dir again from the scenario, so it reads these routed budgets through this pair.
+    p.routed_coarse_change_dir, p.routed_coarse_change_year = p.cur_dir, int(p.year)
+    return p
+
 def regional_transitions(p):
     """Report, per region, the hectares each class passed to each other class in a year, after that year allocated.
 
@@ -1842,11 +2022,20 @@ def regional_transitions(p):
 
     Writes regional_transitions.csv (region, source class, destination class, hectares, diagonal included) and
     regional_transitions_summary.csv (per region and class: before and after stock, unchanged, gross gain and loss,
-    realized net, the intended net fed to the allocator, and the difference). Row sums must equal the starting stock
-    and column sums the produced stock; if they do not, or a map holds a class id with no label, it logs a warning and
-    writes no tables for that year, and the run goes on. Donor violations are reported only when explicit rules are given
+    realized net, the intended net (the coarse budget as given, before any adjacent routing), and the difference). Row
+    sums must equal the starting stock and column sums the produced stock; if they do not, or a map holds a class id
+    with no label, it logs a warning and writes no tables for that year, and the run goes on. The summary also gives the
+    routed coarse budget, a tolerance of one pixel (the region's largest) and whether the target is met; a missed target
+    is logged, and stops the run when p.regional_targets_must_be_met is True. Donor violations are
+    reported only when explicit rules are given
     in p.regional_transitions_allowed_path; none are assumed. It reads maps and reports; it changes nothing.
     """
+    if getattr(p, 'regional_year_dir', None):
+        # Under the allocation_zones iterator's sibling, cur_dir_parent_dir is the last zone's directory, so the year's is restored.
+        p.cur_dir_parent_dir = p.regional_year_dir
+        p.cur_dir = os.path.join(p.regional_year_dir, 'regional_transitions')
+    if getattr(p, 'routed_coarse_change_year', None) == int(p.year):
+        p.projected_coarse_change_dir = p.routed_coarse_change_dir
     p.regional_transitions_path = os.path.join(p.cur_dir, 'regional_transitions.csv')
     p.regional_transitions_summary_path = os.path.join(p.cur_dir, 'regional_transitions_summary.csv')
     if not p.run_this:
@@ -1857,7 +2046,13 @@ def regional_transitions(p):
 
     lulc_path = p.lulc_simplified_paths[p.key_base_year]
     region_ids_path = os.path.join(p.regional_change_dir, 'region_ids.tif')
+    # Intended change is the coarse budget as given, before any routing: adjacent_coarse_budgets keeps the original
+    # directory in p.unrouted_coarse_change_dir when it points allocation at its routed rasters.
+    routed_dir = p.projected_coarse_change_dir
+    routed_paths = seals_utils.projected_coarse_change_paths(p)
+    p.projected_coarse_change_dir = getattr(p, 'unrouted_coarse_change_dir', None) or routed_dir
     change_paths = seals_utils.projected_coarse_change_paths(p)
+    p.projected_coarse_change_dir = routed_dir
     rules_path = getattr(p, 'regional_transitions_allowed_path', None) or None
     years = [int(y) for y in (p.seals_years if hasattr(p, 'seals_years') else p.years)]
     scenario_dir = os.path.dirname(p.cur_dir_parent_dir)
@@ -1875,6 +2070,7 @@ def regional_transitions(p):
     class_labels = list(p.all_class_labels)
     sources = {'lulc': lulc_path, 'ha_fine': p.aoi_ha_per_cell_fine_path, 'region_ids': region_ids_path}
     sources.update({'change_' + label: path for label, path in zip(p.changing_class_labels, change_paths)})
+    sources.update({'routed_' + label: path for label, path in zip(p.changing_class_labels, routed_paths) if path not in change_paths})
     sources.update({'tile_' + str(k): path for k, (_, path) in enumerate(after_tiles)})
     if rules_path:
         sources['allowed_transitions'] = rules_path
@@ -1885,6 +2081,10 @@ def regional_transitions(p):
     hb.create_directories(p.cur_dir)
     provenance_path = os.path.join(p.cur_dir, 'regional_transitions_provenance.json')
     if seals_utils.reuse_outputs_if_inputs_unchanged('regional_transitions', provenance_path, outputs, sources, settings):
+        # The cached tables are reused, but whether they pass is judged again, so a strict run never accepts a failure a permissive run saved.
+        summary = pd.read_csv(p.regional_transitions_summary_path, encoding='utf-8-sig')
+        seals_utils.check_regional_targets(summary, p.year, seals_utils.allocation_options(p)['regional_targets_must_be_met'], settings['tolerance_ha'],
+                                          p.changing_class_labels)
         return p
 
     allowed = seals_utils.read_allowed_transitions(rules_path, class_labels) if rules_path else None
@@ -1894,6 +2094,9 @@ def regional_transitions(p):
     in_region = regions_coarse > 0
     intended = {label: np.bincount(regions_coarse[in_region], weights=hb.as_array(path).astype(np.float64)[in_region], minlength=n_regions + 1)
                 for label, path in zip(p.changing_class_labels, change_paths)}
+    routed = {label: np.bincount(regions_coarse[in_region], weights=hb.as_array(path).astype(np.float64)[in_region], minlength=n_regions + 1)
+              for label, path in zip(p.changing_class_labels, routed_paths)}
+    largest_pixel_ha = np.zeros(n_regions + 1)
     grid = hb.get_raster_info_hb(lulc_path)
     geotransform = grid['geotransform']
     n_cols, n_rows = grid['raster_size']
@@ -1915,6 +2118,8 @@ def regional_transitions(p):
             valid = (before != p.lulc_ndv) & (after != p.lulc_ndv)
             flipped = ((before != p.lulc_ndv) != (after != p.lulc_ndv)) & (region > 0)
             nodata_changed += np.bincount(region[flipped], weights=ha[flipped], minlength=n_regions + 1)
+            counted = valid & (region > 0)
+            np.maximum.at(largest_pixel_ha, region[counted], ha[counted])
             matrix += seals_utils.regional_transition_hectares(before, after, ha, region, valid, class_ids, n_regions)
             for k, class_id in enumerate(class_ids):
                 for stock, array in ((stock_before, before), (stock_after, after)):
@@ -1923,15 +2128,28 @@ def regional_transitions(p):
         transitions, summary = seals_utils.summarize_regional_transitions(matrix, stock_before, stock_after, intended, class_labels, allowed,
                                                                           settings['tolerance_ha'], settings['relative_tolerance'])
     except NameError as error:
-        # An audit must not stop the years that follow: say what went wrong, write no tables and let the run go on.
-        hb.log('regional_transitions: WARNING, no tables written for ' + str(p.year) + ' because ' + str(error))
+        # An audit must not stop the years that follow: say what went wrong, write no tables and let the run go on. A strict run
+        # cannot accept targets it could not check, so it stops.
+        message = 'regional_transitions: no tables written for ' + str(p.year) + ' because ' + str(error)
+        if seals_utils.allocation_options(p)['regional_targets_must_be_met']:
+            raise NameError(message + '. The targets could not be checked, and regional_targets_must_be_met is set.')
+        hb.log('WARNING: ' + message)
         return p
     summary['nodata_changed_ha'] = summary['region_id'].map(lambda r: float(nodata_changed[r]))
+    # Each region must meet its target to within one pixel, so pixels missed in many coarse cells cannot hide behind each cell passing.
+    summary['routed_net_ha'] = [float(routed[label][r]) if label in routed else np.nan for r, label in zip(summary['region_id'], summary['class_label'])]
+    summary['tolerance_ha'] = summary['region_id'].map(lambda r: float(largest_pixel_ha[r]))
+    # Classes without a target (the non-changing ones) are left blank; a target whose residual is not a number is not met.
+    met = summary['realized_minus_intended_ha'].abs() <= summary['tolerance_ha'] + settings['tolerance_ha']
+    summary['target_met'] = pd.array([bool(m) if label in p.changing_class_labels else pd.NA for m, label in zip(met, summary['class_label'])],
+                                     dtype='boolean')
     for table in (transitions, summary):
         table.insert(0, 'year', int(p.year))
     transitions.to_csv(p.regional_transitions_path, encoding='utf-8-sig', index=False)
     summary.to_csv(p.regional_transitions_summary_path, encoding='utf-8-sig', index=False)
     seals_utils.save_provenance(provenance_path, sources, settings)
+    seals_utils.check_regional_targets(summary, p.year, seals_utils.allocation_options(p)['regional_targets_must_be_met'], settings['tolerance_ha'],
+                                          p.changing_class_labels)
     return p
 
 def allocation_zones(p):
@@ -2009,6 +2227,8 @@ def allocation_zones(p):
         
         else: # If it's blank, then assume there is no regional change projected and it is only run with a coarse_projected. Might need to rename this.                        
             projected_coarse_change_dir = os.path.join(p.intermediate_dir, 'coarse_change', 'coarse_simplified_ha_difference_from_previous_year', p.exogenous_label, p.climate_label, p.model_label, p.counterfactual_label, str(p.year))
+        if getattr(p, 'routed_coarse_change_year', None) == int(p.year):
+            projected_coarse_change_dir = p.routed_coarse_change_dir      # adjacent_coarse_budgets ran for this year: allocate its budgets
         a = p.counterfactual_label
         b = p.regional_projections_input_path
         c = p.projected_coarse_change_dir
@@ -2174,6 +2394,11 @@ def allocation_zones(p):
 
         hb.log('Length of iterator after removing non-changing zones:', len(fine_blocks_list))
 
+        # The allocation settings are checked before any tile is kept by file name: a tile made with other settings is never reused.
+        tile_name = 'lulc_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + p.exogenous_label + '_' + p.climate_label + '_' + p.model_label + '_' + p.counterfactual_label + '_' + str(p.year) + '.tif'
+        tile_exists = [hb.path_exists(os.path.join(p.cur_dir, str(block[0]) + '_' + str(block[1]), 'allocation', tile_name)) for block in global_processing_blocks_list]
+        seals_utils.check_allocation_provenance(p, os.path.dirname(p.cur_dir), any(tile_exists), ' in allocation_zones for ' + str(p.year))
+
         # Remove from iterator lists that have already been computed.
         old_fine_blocks_list = fine_blocks_list
         old_coarse_blocks_list = coarse_blocks_list
@@ -2189,9 +2414,7 @@ def allocation_zones(p):
         global_processing_blocks_list = []
 
         for c, fine_block in enumerate(old_global_processing_blocks_list):
-            tile_dir = str(fine_block[0]) + '_' + str(fine_block[1])
-            expected_path = os.path.join(p.cur_dir, tile_dir, 'allocation', 'lulc_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + p.exogenous_label + '_' + p.climate_label + '_' + p.model_label + '_' + p.counterfactual_label + '_' + str(p.year) + '.tif')
-            if not hb.path_exists(expected_path):
+            if not tile_exists[c]:
                 fine_blocks_list.append(old_fine_blocks_list[c])
                 coarse_blocks_list.append(old_coarse_blocks_list[c])
                 processing_blocks_list.append(old_processing_blocks_list[c])
@@ -2584,6 +2807,9 @@ def allocation(passed_p=None):
             # that the previous year lulc will not always be there. The logic below finds the most recent LULC map that
             # exists, reverting to the key_base_year if needed.
             previous_year_dir = p.cur_dir.replace('\\', '/').replace('/' + str(p.year) + '/', '/' + str(p.previous_year) + '/')
+            # The directory of the earlier year whose map this year starts from. Its cumulative_change_happened locks pixels, so the
+            # map and the lock always come from the same accepted year. None means the base map, which locks nothing.
+            accepted_year_dir = None
             if p.previous_year in p.lulc_simplified_paths: # Then it is the base year
 
                 # On the first year, we need to clip from the AOI-wide LULC to the current processing tile.
@@ -2610,10 +2836,13 @@ def allocation(passed_p=None):
                 previous_year_filename = 'lulc_' + p.lulc_src_label + '_' + p.lulc_simplification_label + '_' + p.exogenous_label + '_' + p.climate_label + '_' + p.model_label + '_' + p.counterfactual_label + '_' + str(p.previous_year) + '.tif'
                 tile_starting_lulc_path = os.path.join(previous_year_dir, previous_year_filename)
 
+                if hb.path_exists(tile_starting_lulc_path):
+                    accepted_year_dir = previous_year_dir
                 # If the previous year didnt change, then there wont be a file there. In that case, we search for the previous year that DID change.
-                if not hb.path_exists(tile_starting_lulc_path):
+                # Only years before this one count: this year's or a later year's map from an earlier run is not history yet.
+                else:
                     found_it = False
-                    reversed_years = p.years.copy()
+                    reversed_years = [y for y in p.years if int(y) < int(p.year)]
                     reversed_years.reverse()
 
                     for test_year in reversed_years:
@@ -2622,6 +2851,7 @@ def allocation(passed_p=None):
                         try_path = os.path.join(test_year_dir, test_year_filename)
                         if hb.path_exists(try_path):
                             tile_starting_lulc_path = try_path
+                            accepted_year_dir = test_year_dir
                             found_it = True
                             break
                     # if you still cant find it, just use the starting year
@@ -2769,8 +2999,11 @@ def allocation(passed_p=None):
             hb.debug('p.loss_function_sigma', type(p.loss_function_sigma), p.loss_function_sigma)
             hb.debug('p.call_string', type(p.call_string), p.call_string)
 
-            previous_cumulative_change_happened_path = os.path.join(previous_year_dir, 'cumulative_change_happened.tif')
-            if hb.path_exists(previous_cumulative_change_happened_path):
+            if accepted_year_dir is not None:
+                previous_cumulative_change_happened_path = os.path.join(accepted_year_dir, 'cumulative_change_happened.tif')
+                if not hb.path_exists(previous_cumulative_change_happened_path):
+                    raise NameError('allocation starts ' + str(p.year) + ' from ' + tile_starting_lulc_path + ' but its lock, ' +
+                                    previous_cumulative_change_happened_path + ', is missing, so pixels changed before could change again.')
                 previous_cumulative_change_happened_array = hb.as_array(previous_cumulative_change_happened_path)
                 valid_mask_array = np.where(previous_cumulative_change_happened_array == 1, 0, valid_mask_array)
             else:
@@ -2779,10 +3012,25 @@ def allocation(passed_p=None):
             # if hb.path_exists(previous_change_year_path):
             #     previous_change_year_array = hb.as_array(previous_change_year_path)
 
-            overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots, output_change_arrays, change_happened = \
-                run_projection_allocator(p, projected_coarse_change_3d, lulc_baseline_array, spatial_layers_3d, generation_best_parameters,
-                                         spatial_layer_function_types_1d, valid_mask_array, observed_lulc_array, hectares_per_grid_cell,
-                                         p.cur_dir, tile_match_path, p.call_string)
+            options = seals_utils.allocation_options(p, ' in allocation for ' + str(p.year))
+            allocation_method = options['allocation_method']
+            if allocation_method == 'net_change':
+                # Net gains and net losses are placed together, with the allocator calibration uses. It ignores allow_contracting.
+                report_path = os.path.join(p.cur_dir, 'net_change_allocation_report.csv')
+                # historical_joint_rounding takes the row's history file, validated against this run's changing classes, and its smoothing weight.
+                history_ha, _ = seals_utils.historical_transitions_for(p, options)
+                numerics = None if history_ha is None else {'alpha': options['historical_proportional_smoothing']}
+                lulc_projected_array, output_change_arrays, change_happened = seals_utils.allocate_net_change_for_tile(
+                    projected_coarse_change_3d, lulc_baseline_array, spatial_layers_3d, generation_best_parameters, spatial_layer_function_types_1d,
+                    valid_mask_array, changing_class_indices_array, p.changing_class_labels, hectares_per_grid_cell, options['net_change_from_to_rule'],
+                    report_path, history_ha=history_ha, numerics=numerics)
+            elif allocation_method != 'gridded':
+                raise NameError('allocation_method must be gridded or net_change, not ' + str(allocation_method))
+            else:
+                overall_similarity_score, lulc_projected_array, overall_similarity_plot, class_similarity_scores, class_similarity_plots, output_change_arrays, change_happened = \
+                    run_projection_allocator(p, projected_coarse_change_3d, lulc_baseline_array, spatial_layers_3d, generation_best_parameters,
+                                             spatial_layer_function_types_1d, valid_mask_array, observed_lulc_array, hectares_per_grid_cell,
+                                             p.cur_dir, tile_match_path, p.call_string)
 
             # LEARNING POINT: GDAL silently fails to write if you have a file path too long. This happened below. Fix by enabling long-filepaths in OS.
 
@@ -2798,18 +3046,17 @@ def allocation(passed_p=None):
             #     if not hb.path_exists(lulc_baseline_path):
             #         hb.save_array_as_geotiff(lulc_baseline_array, lulc_baseline_path, tile_match_path, projection_override=generated_projection, ndv=255, data_type=1, compress=True, verbose=False)
 
+            # The map above was just recomputed, so every mask below is written again from this pass, never kept from an earlier one.
             if p.output_writing_level >= 1:
                 change_year_path = os.path.join(p.cur_dir, 'change_year.tif')
-                if not hb.path_exists(change_year_path):
-                    change_year_array = np.zeros(lulc_projected_array.shape, dtype=np.int64)
-                    for c, class_id in enumerate(p.changing_class_indices):
-                        change_year_array += np.where(output_change_arrays[c] == 1, p.year, 0)
-                    hb.save_array_as_geotiff(change_year_array, change_year_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
+                change_year_array = np.zeros(lulc_projected_array.shape, dtype=np.int64)
+                for c, class_id in enumerate(p.changing_class_indices):
+                    change_year_array += np.where(output_change_arrays[c] == 1, p.year, 0)
+                hb.save_array_as_geotiff(change_year_array, change_year_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
 
             if p.output_writing_level >= 1:
                 change_happened_path = os.path.join(p.cur_dir, 'change_happened.tif')
-                if not hb.path_exists(change_happened_path):
-                    hb.save_array_as_geotiff(change_happened, change_happened_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
+                hb.save_array_as_geotiff(change_happened, change_happened_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
 
             if p.output_writing_level >= 5:
                 for i, label in enumerate(p.changing_class_labels):
@@ -2823,40 +3070,38 @@ def allocation(passed_p=None):
 
             # This is the one other required written file because it is used in the next iteration.
             cumulative_change_happened_path = os.path.join(p.cur_dir, 'cumulative_change_happened.tif')
-            if not hb.path_exists(cumulative_change_happened_path):
-                updated_cumulative_change_happened = np.where(change_happened == 1, 1, previous_cumulative_change_happened_array)
-                hb.save_array_as_geotiff(updated_cumulative_change_happened, cumulative_change_happened_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
+            updated_cumulative_change_happened = np.where(change_happened == 1, 1, previous_cumulative_change_happened_array)
+            hb.save_array_as_geotiff(updated_cumulative_change_happened, cumulative_change_happened_path, tile_match_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
+            if p.output_writing_level >= 5:
+                validation_dir = os.path.join(p.cur_dir, 'validation')
+                hb.create_directories(validation_dir)
+                from hazelbean.calculation_core import \
+                    aspect_ratio_array_functions
 
-                if p.output_writing_level >= 5:
-                    validation_dir = os.path.join(p.cur_dir, 'validation')
-                    hb.create_directories(validation_dir)
-                    from hazelbean.calculation_core import \
-                        aspect_ratio_array_functions
+                # import upscale_retaining_sum
+                for c, class_label in enumerate(p.changing_class_labels):
+                    projected_recoarsening_path = os.path.join(validation_dir, class_label + '_allocated_prop.tif')
+                    hb.create_directories(projected_recoarsening_path)
+                    if not hb.path_exists(projected_recoarsening_path):
+                        target_value = p.changing_class_indices[c]
 
-                    # import upscale_retaining_sum
-                    for c, class_label in enumerate(p.changing_class_labels):
-                        projected_recoarsening_path = os.path.join(validation_dir, class_label + '_allocated_prop.tif')
-                        hb.create_directories(projected_recoarsening_path)
-                        if not hb.path_exists(projected_recoarsening_path):
-                            target_value = p.changing_class_indices[c]
+                        upscale_factor = int(p.coarse_resolution / p.fine_resolution)
 
-                            upscale_factor = int(p.coarse_resolution / p.fine_resolution)
+                        was_class = np.where(lulc_baseline_array == target_value, 1, 0).astype(np.float64)
+                        is_class = np.where(lulc_projected_array == target_value, 1, 0).astype(np.float64)
 
-                            was_class = np.where(lulc_baseline_array == target_value, 1, 0).astype(np.float64)
-                            is_class = np.where(lulc_projected_array == target_value, 1, 0).astype(np.float64)
-
-                            was_class_coarse = aspect_ratio_array_functions.upscale_retaining_sum(was_class, upscale_factor)
-                            is_class_coarse = aspect_ratio_array_functions.upscale_retaining_sum(is_class, upscale_factor)
-                            hectares_per_grid_cell_upscaled = aspect_ratio_array_functions.upscale_using_mean(hectares_per_grid_cell, upscale_factor)
-                            net = is_class_coarse - was_class_coarse
-                            net_ha = net * hectares_per_grid_cell_upscaled
+                        was_class_coarse = aspect_ratio_array_functions.upscale_retaining_sum(was_class, upscale_factor)
+                        is_class_coarse = aspect_ratio_array_functions.upscale_retaining_sum(is_class, upscale_factor)
+                        hectares_per_grid_cell_upscaled = aspect_ratio_array_functions.upscale_using_mean(hectares_per_grid_cell, upscale_factor)
+                        net = is_class_coarse - was_class_coarse
+                        net_ha = net * hectares_per_grid_cell_upscaled
 
 
-                            hb.save_array_as_geotiff(net_ha, projected_recoarsening_path, block_ha_per_cell_coarse_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
+                        hb.save_array_as_geotiff(net_ha, projected_recoarsening_path, block_ha_per_cell_coarse_path, projection_override=generated_projection, ndv=-9999, data_type=5, compress=True, verbose=False)
 
 
 
-                # seals_utils.calc_observed_lulc_change_for_two_lulc_paths(previous_year_path, lulc_projected_path, block_ha_per_cell_coarse_path, p.changing_class_indices, validation_dir)
+            # seals_utils.calc_observed_lulc_change_for_two_lulc_paths(previous_year_path, lulc_projected_path, block_ha_per_cell_coarse_path, p.changing_class_indices, validation_dir)
 
 
 
@@ -2889,6 +3134,12 @@ def stitched_lulc_simplified_scenarios(p):
 
 
                     p.lulc_projected_stitched_path = os.path.join(p.cur_dir, stitched_output_name + '.tif')
+
+                    # A stitched map, or the tiles it is stitched from, made with other allocation settings is never reused.
+                    if hb.path_exists(p.lulc_projected_stitched_path) or os.path.isdir(os.path.join(target_dir, 'allocation_zones')):
+                        historical = seals_utils.uses_history(seals_utils.allocation_options(p))
+                        p.history_baseline_year = seals_utils.scenario_baseline_year(p, row) if historical else None
+                        seals_utils.check_allocation_provenance(p, target_dir, True, ' in stitched_lulc_simplified_scenarios for ' + str(year))
 
                     if not hb.path_exists(p.lulc_projected_stitched_path):
                         # Walking the allocation zones is minutes per map on a shared filesystem; it is

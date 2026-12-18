@@ -31,6 +31,9 @@ def initialize_project(p):
         raise RuntimeError('seals initialize_project(p) was called before the scenarios file was initialized: p.scenarios_df does not exist. Call hb.initialize_scenarios(p, p.scenario_definitions_filename) BEFORE any model initialize_project call (EE Spec ordering rule).')
 
     set_advanced_options(p)
+    # Every row's allocator options are checked now, so a bad value or a net_change row without a from-to rule stops the run before it starts.
+    seals_utils.check_scenario_allocation_options(p)
+    seals_utils.set_allocation_options(p)  # row 0's values, now known to be valid, resolved onto p
 
     # Derived attributes (resolutions, correspondence dicts, class indices) from the hydrated scenario row.
     seals_utils.set_derived_attributes(p)
@@ -88,6 +91,25 @@ def set_advanced_options(p):
     # goes on it. Allowing it leads to a greater amount of the requested allocation
     # happening, but it can lead to funnylooking total-flip cells.
     p.allow_contracting = 0
+    # The allocator options, defaults in seals_utils.ALLOCATION_OPTION_DEFAULTS. Each may be a scenarios CSV column, set per row:
+    # - allocation_method: 'gridded' (default) places positive coarse change only, with seals_allocation_gridded_input. 'net_change' places
+    #   gains and losses together with seals_utils.allocate_net_change and needs net_change_from_to_rule, which has no default: the split of
+    #   losses among gains is a choice (see seals_utils.NET_CHANGE_FROM_TO_RULES).
+    # - whole_pixel_rounding_experimental: experimental, off by default and not signed off. With net_change, adjacent_coarse_budgets rounds
+    #   the routed budgets to whole pixels per region (two integer programs per region). It uses each cell's mean pixel, so it does not
+    #   conserve realized hectares where the pixels a class changes differ in area from that mean.
+    # - regional_targets_must_be_met: when True, regional_transitions stops the run where a region misses a GTAP target by more than one
+    #   pixel. It always reports it.
+    # A CSV column is authoritative for every row, and a blank cell takes the default. Without a column, every row takes the value set here,
+    # or what the run file sets on p after initialize_project. One exception: a CSV row that selects net_change must give its from-to rule
+    # in a net_change_from_to_rule column, because initialize_project checks it before a run file can set one. Flags accept True/False or
+    # 1/0. The row-0 values the CSV hydrated are kept, and initialize_project checks every row, row 0 included, against the CSV.
+    columns = p.scenarios_df.columns if hasattr(p, 'scenarios_df') else []
+    for name, default in seals_utils.ALLOCATION_OPTION_DEFAULTS.items():
+        if name not in columns:
+            setattr(p, name, default)
+    if not hasattr(p, 'scenarios_df'):
+        seals_utils.set_allocation_options(p)
 
     # Change how many generations of training to allow. A generation is an exhaustive search so relatievely few generations are required to get to a point
     # where no more improvements can be found.

@@ -1,4 +1,4 @@
-import logging, os, math, sys, json, glob
+import itertools, logging, os, math, sys, json, glob
 from osgeo import gdal
 import numpy as np
 import scipy
@@ -605,6 +605,469 @@ def assign_df_row_to_object_attributes(input_object, input_row):
             and scenario_type is not None and str(scenario_type) != 'baseline'):
         input_object.years = seals_years
 
+# The allocator options a scenarios CSV may set per row, with the values a row gets when its cell is blank or the column is absent.
+# A historical_joint_rounding row without historical_proportional_smoothing takes PRIOR_SHARE_NUMERICS['alpha']; every other row leaves it blank.
+ALLOCATION_OPTION_DEFAULTS = {'allocation_method': 'gridded', 'net_change_from_to_rule': None,
+                              'whole_pixel_rounding_experimental': False, 'regional_targets_must_be_met': False,
+                              'historical_transitions_source': None, 'historical_proportional_smoothing': None}
+ALLOCATION_METHODS = ('gridded', 'net_change')
+NET_CHANGE_FROM_TO_RULES = ('proportional', 'proportional_capacity', 'proportional_joint_rounding', 'historical_joint_rounding')
+# Other spellings of the same method or rule. Each is replaced by its canonical value before p, a provenance file or a task sees it, so the
+# spelling alone never changes a result or invalidates a cache.
+ALLOCATION_METHOD_ALIASES = {'donor_to_recipient': 'net_change'}
+# capacity: the donor-recipient split is adjusted to the pixels each pair can actually supply. joint_rounding: the pair counts are rounded to
+# whole pixels together, keeping each donor's and each recipient's pixel total, before the capacity adjustment.
+NET_CHANGE_FROM_TO_RULE_ALIASES = {'proportional_unadjusted': 'proportional',
+                                   'proportional_repaired': 'proportional_capacity', 'proportional_group_adjusted': 'proportional_capacity',
+                                   'proportional_controlled': 'proportional_joint_rounding',
+                                   'controlled_proportional_repaired': 'proportional_joint_rounding',
+                                   'historical_controlled': 'historical_joint_rounding', 'historical_repaired': 'historical_joint_rounding'}
+HISTORICAL_TRANSITIONS_COLUMNS = ('src_id', 'dst_id', 'src_label', 'dst_label', 'gross_ha', 'window_start_year', 'window_end_year', 'source_label')
+ALLOCATION_PROVENANCE_FILE_NAME = 'allocation_provenance.json'
+
+def canonical_from_to_rule(rule):
+    """The canonical name of a from-to rule given by its name or an alias. Anything else comes back unchanged, for the caller to refuse."""
+    return NET_CHANGE_FROM_TO_RULE_ALIASES.get(rule, rule)
+
+def _is_blank_option(value):
+    if value is None:
+        return True
+    if isinstance(value, float) and np.isnan(value):
+        return True
+    return isinstance(value, str) and value.strip().lower() in ('', 'nan', 'none')
+
+def _parse_option_flag(name, value, where):
+    """True or False from a bool, 0 or 1, or the strings true, false, 1 and 0 in any case. Anything else stops the run."""
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    if isinstance(value, (int, float, np.integer, np.floating)) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str) and value.strip().lower() in ('true', '1', '1.0', 'false', '0', '0.0'):
+        return value.strip().lower() in ('true', '1', '1.0')
+    raise NameError(name + where + ' must be True or False (or 1 or 0), not ' + repr(value) + '.')
+
+def _choices(canonical, aliases):
+    return ', '.join(canonical) + ' (or ' + ', '.join(name + ' for ' + aliases[name] for name in aliases) + ')'
+
+def resolve_allocation_options(values, where=''):
+    """Validate the allocator options, replace aliases by canonical values and fill blanks with their defaults.
+
+    Args:
+        values (dict): option name to raw value. A missing name, None, NaN or an empty string takes the default in ALLOCATION_OPTION_DEFAULTS.
+        where (str): appended to error messages to say which scenario row or task the values came from.
+
+    Returns:
+        dict: every option in ALLOCATION_OPTION_DEFAULTS, canonical, with booleans as bool and the smoothing weight as float or None.
+
+    Raises:
+        NameError: an unknown method or from-to rule, a flag that is not true or false, net_change without a from-to rule, a history file or
+            smoothing weight on any row that is not net_change with historical_joint_rounding, historical_joint_rounding without a history file, or a
+            smoothing weight that is not a number in [0, 1].
+    """
+    options = {}
+    for name, default in ALLOCATION_OPTION_DEFAULTS.items():
+        value = values.get(name)
+        options[name] = default if _is_blank_option(value) else value
+    method = str(options['allocation_method']).strip()
+    method = ALLOCATION_METHOD_ALIASES.get(method, method)
+    if method not in ALLOCATION_METHODS:
+        raise NameError('allocation_method' + where + ' must be one of ' + _choices(ALLOCATION_METHODS, ALLOCATION_METHOD_ALIASES) + ', not ' +
+                        repr(options['allocation_method']) + '.')
+    options['allocation_method'] = method
+    if options['net_change_from_to_rule'] is not None:
+        rule = canonical_from_to_rule(str(options['net_change_from_to_rule']).strip())
+        if rule not in NET_CHANGE_FROM_TO_RULES:
+            raise NameError('net_change_from_to_rule' + where + ' must be one of ' + _choices(NET_CHANGE_FROM_TO_RULES, NET_CHANGE_FROM_TO_RULE_ALIASES) +
+                            ' or blank, not ' + repr(options['net_change_from_to_rule']) + '.')
+        options['net_change_from_to_rule'] = rule
+    for name in ('whole_pixel_rounding_experimental', 'regional_targets_must_be_met'):
+        options[name] = _parse_option_flag(name, options[name], where)
+    if method == 'net_change' and options['net_change_from_to_rule'] is None:
+        raise NameError('allocation_method net_change' + where + ' needs net_change_from_to_rule, one of ' + ', '.join(NET_CHANGE_FROM_TO_RULES) +
+                        '. The split of losses among gains has no default.')
+    historical = method == 'net_change' and options['net_change_from_to_rule'] == 'historical_joint_rounding'
+    path = options['historical_transitions_source']
+    if historical and path is None:
+        raise NameError('net_change_from_to_rule historical_joint_rounding' + where + ' needs historical_transitions_source, the CSV of gross historical '
+                        'transitions it takes its shares from.')
+    if path is not None and not historical:
+        raise NameError('historical_transitions_source' + where + ' is used only by allocation_method net_change with net_change_from_to_rule '
+                        'historical_joint_rounding. Leave it blank for this row, which would otherwise ignore it.')
+    options['historical_transitions_source'] = None if path is None else str(path).strip()
+    smoothing = options['historical_proportional_smoothing']
+    if smoothing is not None:
+        if not historical:
+            raise NameError('historical_proportional_smoothing' + where + ' is used only by net_change_from_to_rule historical_joint_rounding. '
+                            'Leave it blank for this row, which would otherwise ignore it.')
+        try:
+            if isinstance(smoothing, (bool, np.bool_)):
+                raise ValueError
+            smoothing = float(smoothing)
+        except (TypeError, ValueError):
+            raise NameError('historical_proportional_smoothing' + where + ' must be a number in [0, 1], not ' + repr(smoothing) + '.')
+        if not (np.isfinite(smoothing) and 0.0 <= smoothing <= 1.0):
+            raise NameError('historical_proportional_smoothing' + where + ' must be in [0, 1], not ' + repr(smoothing) + '. It is the weight of '
+                            'the proportional shares: 0.05 keeps 95% of the historical shares, 1 gives proportional_joint_rounding.')
+    elif historical:
+        smoothing = float(PRIOR_SHARE_NUMERICS['alpha'])
+    options['historical_proportional_smoothing'] = smoothing
+    return options
+
+def allocation_options(p, where=''):
+    """The validated allocator options p carries now. Tasks read the options through this, never with bool() or getattr defaults of their own."""
+    return resolve_allocation_options({name: getattr(p, name, None) for name in ALLOCATION_OPTION_DEFAULTS}, where)
+
+def set_allocation_options(p, where=''):
+    """Validate the options p carries, write the resolved values back onto p and return them."""
+    options = allocation_options(p, where)
+    for name, value in options.items():
+        setattr(p, name, value)
+    return options
+
+def local_input_path(p, value):
+    """The existing local file a path value names, or None. Never downloads.
+
+    An absolute path must exist as given. A relative path is looked for, in this order, in the local directories p.get_path searches before
+    any cloud bucket: cur_dir, intermediate_dir, input_dir, input_template_dir and base_data_dir.
+    """
+    if _is_blank_option(value):
+        return None
+    value = str(value).strip()
+    if os.path.isabs(value):
+        return os.path.normpath(value) if os.path.isfile(value) else None
+    for name in ('cur_dir', 'intermediate_dir', 'input_dir', 'input_template_dir', 'base_data_dir'):
+        directory = getattr(p, name, None)
+        if directory and os.path.isfile(os.path.join(directory, value)):
+            return os.path.normpath(os.path.join(directory, value))
+    return None
+
+def row_changing_classes(p, row, where=''):
+    """The changing class ids and labels a scenarios row will run with, derived from its own correspondence files before any task runs.
+
+    Each correspondence path is the row's own cell, or p's value when the row leaves it blank or the CSV has no such column. Both are resolved
+    locally, and the classes come from set_class_indices_from_correspondences, the code set_derived_attributes runs.
+    """
+    import types
+    dicts = {}
+    for name in ('lulc_correspondence_path', 'coarse_correspondence_path'):
+        value = row[name] if name in row.index and not _is_blank_option(row[name]) else getattr(p, name, None)
+        path = local_input_path(p, value)
+        if path is None:
+            raise NameError(name + where + ' is needed to derive this row\'s changing classes before anything runs, but ' + repr(value)
+                            + ' is not a local file. SEALS does not download it for this check.')
+        dicts[name.replace('_path', '_dict')] = hb.utils.get_reclassification_dict_from_df(path, 'src_id', 'dst_id', 'src_label', 'dst_label')
+    target = types.SimpleNamespace(**dicts)
+    set_class_indices_from_correspondences(target)
+    return [int(i) for i in target.changing_class_indices], [str(label) for label in target.changing_class_labels]
+
+def scenario_baseline_year(p, row, where=''):
+    """The observed base year a scenarios row starts from: the key_base_year of the baseline row its baseline_reference_label names, else its own.
+
+    A history window must end by this year. It is never a later projection year, so no projected land cover can enter a history.
+    """
+    df = p.scenarios_df
+    reference = row['baseline_reference_label'] if 'baseline_reference_label' in row.index else None
+    source = row
+    if not _is_blank_option(reference):
+        matches = df[df['scenario_label'] == reference] if 'scenario_label' in df.columns else df.iloc[0:0]
+        if len(matches) != 1 or str(matches.iloc[0].get('scenario_type', '')).strip() != 'baseline':
+            raise NameError('baseline_reference_label' + where + ' must name exactly one baseline row, not ' + repr(reference) + '.')
+        source = matches.iloc[0]
+    value = source['key_base_year'] if 'key_base_year' in source.index else getattr(p, 'key_base_year', None)
+    if isinstance(value, (list, tuple)):
+        value = value[0] if len(value) else None
+    if _is_blank_option(value):
+        raise NameError('key_base_year' + where + ' is needed to check that the history window ends by the base year.')
+    return int(float(str(value).split()[0]))
+
+_HISTORICAL_TRANSITIONS_CACHE = {}
+
+def read_historical_transitions(path, class_ids, class_labels, baseline_year, where=''):
+    """Read and validate a historical transitions CSV and assemble it as the matrix historical_joint_rounding takes.
+
+    The file is long format, utf-8 (with or without BOM), one row per source and destination class, with exactly the columns
+    HISTORICAL_TRANSITIONS_COLUMNS. gross_ha are gross hectares, never netted against the reverse transition. Pairs not listed are 0. The
+    window and source label must be the same on every row. A file is validated once per content hash, class list and base year.
+
+    Args:
+        path (str): local path of the CSV.
+        class_ids (list): the run's changing class ids, in the order of the matrix.
+        class_labels (list): their labels, which the file's labels must match.
+        baseline_year (int): the observed base year. The window must end by it.
+        where (str): appended to error messages.
+
+    Returns:
+        tuple: (n_classes, n_classes) float64 matrix, row class to column class, and a dict with the path, sha256, window, source label and the
+            changing classes that give no hectares in the file (they fall back to proportional shares, and are logged).
+
+    Raises:
+        NameError: unknown or extra columns, an id that is not a changing class, a label that does not match its id, a duplicate pair, a
+            diagonal row with hectares, hectares that are negative or not finite, a window that is not one pair of whole years with
+            start < end <= baseline_year, or an empty source label.
+    """
+    import hashlib
+    with open(path, 'rb') as f:
+        sha256 = hashlib.sha256(f.read()).hexdigest()
+    key = (sha256, tuple(int(i) for i in class_ids), tuple(str(label) for label in class_labels), int(baseline_year))
+    if key in _HISTORICAL_TRANSITIONS_CACHE:
+        matrix, info = _HISTORICAL_TRANSITIONS_CACHE[key]
+        return matrix.copy(), dict(info, path=path)
+    where = where + ' (history file ' + str(path) + ')'
+    df = pd.read_csv(path, encoding='utf-8-sig', dtype=str, keep_default_na=False)
+    if set(df.columns) != set(HISTORICAL_TRANSITIONS_COLUMNS):
+        raise NameError('The historical transitions file' + where + ' must have exactly the columns ' + ', '.join(HISTORICAL_TRANSITIONS_COLUMNS) +
+                        ', not ' + ', '.join(df.columns) + '.')
+    if len(df) == 0:
+        raise NameError('The historical transitions file' + where + ' has no rows.')
+
+    def whole_numbers(column):
+        values = pd.to_numeric(df[column].str.strip(), errors='coerce').to_numpy(dtype=np.float64)
+        if not np.all(np.isfinite(values)) or np.any(values != np.round(values)):
+            raise NameError(column + where + ' must be whole numbers on every row.')
+        return values.astype(np.int64)
+
+    src, dst = whole_numbers('src_id'), whole_numbers('dst_id')
+    start_years, end_years = whole_numbers('window_start_year'), whole_numbers('window_end_year')
+    gross = pd.to_numeric(df['gross_ha'].str.strip(), errors='coerce').to_numpy(dtype=np.float64)
+    labels_by_id = {int(i): str(label) for i, label in zip(class_ids, class_labels)}
+    for ids, labels, side in ((src, df['src_label'], 'src'), (dst, df['dst_label'], 'dst')):
+        for i, label in zip(ids, labels.str.strip()):
+            if int(i) not in labels_by_id:
+                raise NameError(side + '_id ' + str(int(i)) + where + ' is not one of this run\'s changing classes ' + str(list(labels_by_id)) + '.')
+            if label != labels_by_id[int(i)]:
+                raise NameError(side + '_label ' + repr(label) + where + ' does not match class ' + str(int(i)) + ', which is ' +
+                                repr(labels_by_id[int(i)]) + ' in this run\'s correspondence.')
+    pairs = list(zip(src.tolist(), dst.tolist()))
+    if len(set(pairs)) != len(pairs):
+        raise NameError('The historical transitions file' + where + ' lists a source and destination pair more than once.')
+    if not np.all(np.isfinite(gross)) or np.any(gross < 0):
+        raise NameError('gross_ha' + where + ' must be a finite number >= 0 on every row.')
+    if np.any((src == dst) & (gross != 0)):
+        raise NameError('The historical transitions file' + where + ' gives hectares to a class staying the same class. Only transitions between '
+                        'two classes are read.')
+    if len(set(start_years.tolist())) != 1 or len(set(end_years.tolist())) != 1:
+        raise NameError('window_start_year and window_end_year' + where + ' must be the same on every row: one file holds one window.')
+    window_start, window_end = int(start_years[0]), int(end_years[0])
+    if not window_start < window_end <= int(baseline_year):
+        raise NameError('The history window ' + str(window_start) + '-' + str(window_end) + where + ' must satisfy start < end <= ' +
+                        str(int(baseline_year)) + ', the observed base year, so no projected land cover enters the history.')
+    source_labels = set(df['source_label'].str.strip())
+    if len(source_labels) != 1 or '' in source_labels:
+        raise NameError('source_label' + where + ' must be one nonempty label, the same on every row.')
+    position = {int(i): k for k, i in enumerate(class_ids)}
+    matrix = np.zeros((len(class_ids), len(class_ids)), dtype=np.float64)
+    for (i, j), hectares in zip(pairs, gross):
+        if i != j:
+            matrix[position[i], position[j]] = hectares
+    without = [int(i) for k, i in enumerate(class_ids) if matrix[k].sum() == 0]
+    if without:
+        hb.log('History file ' + str(path) + where + ' gives no hectares from classes ' + str(without) + '. Where they lose land they take '
+               'proportional shares, and the allocation diagnostics list them in history_fallback_classes.')
+    info = {'path': path, 'sha256': sha256, 'window_start_year': window_start, 'window_end_year': window_end, 'source_label': source_labels.pop(),
+            'classes_without_history': without}
+    _HISTORICAL_TRANSITIONS_CACHE[key] = (matrix, info)
+    return matrix.copy(), dict(info)
+
+def allocation_provenance(options, history_info=None):
+    """The settings that decide what an allocation writes, as stored in allocation_provenance.json and compared before any map is reused.
+
+    Only settings that act are recorded: the from-to rule and the whole-pixel flag only under net_change, the history only under
+    historical_joint_rounding. The history is recorded by content hash, window and source label, so moving the file changes nothing.
+    regional_targets_must_be_met is not recorded, because it only stops a run and never changes a map.
+    """
+    record = {'allocation_method': options['allocation_method']}
+    if options['allocation_method'] == 'net_change':
+        record['net_change_from_to_rule'] = options['net_change_from_to_rule']
+        record['whole_pixel_rounding_experimental'] = bool(options['whole_pixel_rounding_experimental'])
+        if options['net_change_from_to_rule'] == 'historical_joint_rounding':
+            if history_info is None:
+                raise NameError('historical_joint_rounding provenance needs the history file\'s information.')
+            record['historical_proportional_smoothing'] = float(options['historical_proportional_smoothing'])
+            record.update({'historical_transitions_sha256': history_info['sha256'], 'window_start_year': history_info['window_start_year'],
+                           'window_end_year': history_info['window_end_year'], 'source_label': history_info['source_label']})
+    return record
+
+def uses_history(options):
+    """True when resolved allocator options read a history file: net_change with historical_joint_rounding."""
+    return options['allocation_method'] == 'net_change' and options['net_change_from_to_rule'] == 'historical_joint_rounding'
+
+def historical_transitions_for(p, options):
+    """The history matrix and its information for p's current scenario, or (None, None) when its rule takes no history.
+
+    The window is checked against p.history_baseline_year, the base year of the baseline row the scenario refers to, which every task sets
+    from the scenario's own row (scenario_baseline_year). It is the year check_scenario_allocation_options used, never the projection row's
+    own key_base_year.
+    """
+    if not uses_history(options):
+        return None, None
+    path = local_input_path(p, options['historical_transitions_source'])
+    if path is None:
+        raise NameError('historical_transitions_source ' + repr(options['historical_transitions_source']) + ' is not a local file.')
+    if getattr(p, 'history_baseline_year', None) is None:
+        raise NameError('history_baseline_year is not set for ' + str(p.counterfactual_label) + '. Every task that reads a history sets it from '
+                        'the scenario row with seals_utils.scenario_baseline_year.')
+    return read_historical_transitions(path, p.changing_class_indices, p.changing_class_labels, int(p.history_baseline_year),
+                                       ' for ' + str(p.counterfactual_label))
+
+def check_allocation_provenance(p, year_dir, outputs_exist, where=''):
+    """Before a task reuses or skips anything in year_dir, check that it was made with the settings p carries now, and record them if new.
+
+    A recorded allocation_provenance.json must match. With no record: maps already there are reused only if p asks for the default allocator,
+    exactly as SEALS always reused maps by file name, and nothing is recorded for them, since nothing shows what made them. Maps without a
+    record are refused for any other settings. A year with no maps gets the record now, before its first map is written.
+
+    Returns:
+        dict: the current settings.
+    """
+    options = allocation_options(p, where)
+    _, history_info = historical_transitions_for(p, options)
+    current = allocation_provenance(options, history_info)
+    path = os.path.join(year_dir, ALLOCATION_PROVENANCE_FILE_NAME)
+    if hb.path_exists(path):
+        with open(path, encoding='utf-8') as f:
+            recorded = json.load(f)['settings']
+        if recorded.get('net_change_from_to_rule') is not None:
+            recorded['net_change_from_to_rule'] = canonical_from_to_rule(recorded['net_change_from_to_rule'])
+        if recorded != current:
+            raise NameError('The allocation outputs in ' + year_dir + where + ' were made with ' + json.dumps(recorded) + ', not the current ' +
+                            json.dumps(current) + '. They are not reused. Use a fresh project root (run_mode full, or a new project_name), or '
+                            'delete this scenario\'s allocation and stitched outputs.')
+        return current
+    if outputs_exist:
+        if current == allocation_provenance(resolve_allocation_options({})):
+            hb.log('Reusing allocation outputs in ' + year_dir + ' made before allocation provenance was recorded, for the default allocator, as '
+                   'SEALS always reused them by file name.')
+            return current
+        raise NameError('The allocation outputs in ' + year_dir + where + ' have no ' + ALLOCATION_PROVENANCE_FILE_NAME + ', so nothing shows which '
+                        'allocator made them, and the current settings ' + json.dumps(current) + ' are not the default. Use a fresh project root '
+                        '(run_mode full, or a new project_name), or delete this scenario\'s allocation and stitched outputs.')
+    os.makedirs(year_dir, exist_ok=True)
+    record = {'settings': current, 'historical_transitions_source': None if history_info is None else history_info['path']}
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(record, f, indent=1)
+    return current
+
+CLASS_SCHEME_COLUMNS = ('lulc_correspondence_path', 'coarse_correspondence_path')
+
+def check_shared_class_scheme(p):
+    """Refuse a scenarios CSV whose rows would run with different changing classes.
+
+    Preprocessing, the coarse change rasters and the allocations iterator all use the classes set_derived_attributes derives from row 0's
+    correspondence files, so every row must share them. Rows whose correspondence cells read the same as row 0's (a blank cell takes p's
+    value) share them without any file being read. Otherwise each row's classes are derived from its own files, which must be local, and
+    compared with row 0's. Different files that give the same classes are accepted."""
+    df = p.scenarios_df
+    if len(df) < 2:
+        return
+    def cell(row, name):
+        value = row[name] if name in row.index and not _is_blank_option(row[name]) else getattr(p, name, None)
+        return None if _is_blank_option(value) else str(value).strip().replace('\\', '/')
+    rows = [row for _, row in df.iterrows()]
+    first = tuple(cell(rows[0], name) for name in CLASS_SCHEME_COLUMNS)
+    if all(tuple(cell(row, name) for name in CLASS_SCHEME_COLUMNS) == first for row in rows[1:]):
+        return
+    csv_name = str(getattr(p, 'scenario_definitions_path', 'the scenarios CSV'))
+    reference = row_changing_classes(p, rows[0], ' in scenarios row 1 of ' + csv_name)
+    for position, row in enumerate(rows[1:], start=2):
+        where = ' in scenarios row ' + str(position) + ' of ' + csv_name
+        classes = row_changing_classes(p, row, where)
+        if classes != reference:
+            raise NameError('Scenarios row ' + str(position) + ' of ' + csv_name + ' changes classes ' + str(classes[1]) + ' (ids ' + str(classes[0])
+                            + '), but row 1 changes ' + str(reference[1]) + ' (ids ' + str(reference[0]) + '). Every task runs with row 1\'s '
+                            'classes, so all rows of one scenarios CSV must share one class scheme. Use a separate scenarios CSV and project '
+                            'for the other scheme.')
+
+def check_scenario_allocation_options(p):
+    """Validate the allocator options of every row of p.scenarios_df before anything runs.
+
+    A column the CSV has is authoritative for every row, and a blank cell there takes the package default. An option the CSV has no
+    column for takes the value p carries (the default, or what the run file set), the same for every row. A row that selects net_change
+    must also give its from-to rule in the CSV: this runs inside initialize_project, before a run file could set one on p.
+
+    A historical_joint_rounding row's history file is found locally (never downloaded) and validated against the changing classes of that row's
+    own correspondence files and against its baseline row's base year. Two projection rows that write the same scenario directory must have
+    the same allocation settings. calibration_allocation_method may only be blank or change_matrix."""
+    if 'historical_transitions_path' in p.scenarios_df.columns:
+        raise NameError(str(getattr(p, 'scenario_definitions_path', 'The scenarios CSV')) + ' has a historical_transitions_path column. Rename it '
+                        'historical_transitions_source: the value is the local filepath of a history CSV, and a *_path column would be resolved '
+                        'with p.get_path, which may look for it in the cloud bucket.')
+    check_shared_class_scheme(p)
+    columns = [name for name in ALLOCATION_OPTION_DEFAULTS if name in p.scenarios_df.columns]
+    settings_by_directory = {}
+    for position, (_, row) in enumerate(p.scenarios_df.iterrows()):
+        values = {name: getattr(p, name, None) for name in ALLOCATION_OPTION_DEFAULTS if name not in columns}
+        # The history path is read as written: hydrating it would let p.get_path look in a cloud bucket for a missing file.
+        values.update({name: row[name] if name == 'historical_transitions_source' else hb.parse_attribute_value(p, name, row[name]) for name in columns})
+        label = row['scenario_label'] if 'scenario_label' in row.index else row.get('counterfactual_label', '')
+        where = ' in scenarios row ' + str(position + 1) + ' (' + str(label) + ') of ' + str(getattr(p, 'scenario_definitions_path', 'the scenarios CSV'))
+        if ('allocation_method' in columns and 'net_change_from_to_rule' not in columns and not _is_blank_option(values['allocation_method'])
+                and ALLOCATION_METHOD_ALIASES.get(str(values['allocation_method']).strip(), str(values['allocation_method']).strip()) == 'net_change'):
+            raise NameError('allocation_method net_change' + where + ' needs a net_change_from_to_rule column in the same CSV, with ' +
+                            ' or '.join(NET_CHANGE_FROM_TO_RULES) + ' in that row. A rule set on p after initialize_project is not read for a '
+                            'method the CSV selects, and the split of losses among gains has no default.')
+        options = resolve_allocation_options(values, where)
+        history_info = None
+        if options['allocation_method'] == 'net_change' and options['net_change_from_to_rule'] == 'historical_joint_rounding':
+            path = local_input_path(p, options['historical_transitions_source'])
+            if path is None:
+                raise NameError('historical_transitions_source ' + repr(options['historical_transitions_source']) + where + ' is not a local file in '
+                                'the project input directories or base_data. SEALS does not download history files.')
+            class_ids, class_labels = row_changing_classes(p, row, where)
+            _, history_info = read_historical_transitions(path, class_ids, class_labels, scenario_baseline_year(p, row, where), where)
+        if str(row.get('scenario_type', '')).strip() != 'baseline':
+            directory = tuple(str(row.get(name, '')) for name in ('exogenous_label', 'climate_label', 'model_label', 'counterfactual_label'))
+            settings = allocation_provenance(options, history_info)
+            if directory in settings_by_directory and settings_by_directory[directory][1] != settings:
+                raise NameError('Scenarios rows ' + str(settings_by_directory[directory][0]) + ' and ' + str(position + 1) + ' of ' +
+                                str(getattr(p, 'scenario_definitions_path', 'the scenarios CSV')) + ' write the same scenario directory ' +
+                                '/'.join(directory) + ' with different allocation settings: ' + json.dumps(settings_by_directory[directory][1]) +
+                                ' and ' + json.dumps(settings) + '. Give each its own counterfactual_label.')
+            settings_by_directory.setdefault(directory, (position + 1, settings))
+
+def set_class_indices_from_correspondences(target):
+    """Set the class index and label lists set_derived_attributes derives from the two correspondence dicts already on target.
+
+    target is p, or any object carrying lulc_correspondence_dict and coarse_correspondence_dict, so the scenario-CSV check can derive a
+    row's changing classes exactly as the run will. The body is the block set_derived_attributes ran inline, unchanged."""
+    ## Load the indices and labels from the COARSE correspondence. We need this go get waht calsses are changing.
+    if target.coarse_correspondence_dict is not None:
+
+        coarse_dst_ids = target.coarse_correspondence_dict['dst_ids']
+        target.coarse_correspondence_class_indices = sorted([int(i) for i in coarse_dst_ids])
+
+        coarse_dst_ids_to_labels = target.coarse_correspondence_dict['dst_ids_to_labels']
+        target.coarse_correspondence_class_labels = [str(coarse_dst_ids_to_labels[i]) for i in target.coarse_correspondence_class_indices]
+
+
+    if target.lulc_correspondence_dict is not None:
+        lulc_dst_ids = target.lulc_correspondence_dict['dst_ids']
+        target.lulc_correspondence_class_indices = sorted([int(i) for i in lulc_dst_ids])
+
+        lulc_dst_ids_to_labels = target.lulc_correspondence_dict['dst_ids_to_labels']
+        target.lulc_correspondence_class_labels = [str(lulc_dst_ids_to_labels[i]) for i in target.lulc_correspondence_class_indices]
+
+    # Define the nonchanging class indices as anything in the lulc simplification classes that is not in the coarse simplification classes
+    target.nonchanging_class_indices = [int(i) for i in target.lulc_correspondence_class_indices if i not in target.coarse_correspondence_class_indices] # These are the indices of classes THAT CANNOT EXPAND/CONTRACT
+
+    # Classes a project wants protected beyond the non-changing ones: classes nothing may
+    # expand onto even though they do have a coarse demand. Empty by default. The no-demand
+    # classes are derived above; anything further is a scenario statement rather than a
+    # property of the correspondences, so it has to be named. Urban is the standing example,
+    # since it expands but built land is not un-built.
+
+    target.changing_coarse_correspondence_class_indices = [int(i) for i in target.coarse_correspondence_class_indices if i not in target.nonchanging_class_indices] # These are the indices of classes THAT CAN EXPAND/CONTRACT
+    target.changing_coarse_correspondence_class_labels = [str(target.coarse_correspondence_dict['dst_ids_to_labels'][i]) for i in target.changing_coarse_correspondence_class_indices if i not in target.nonchanging_class_indices]
+    target.changing_lulc_correspondence_class_indices = [int(i) for i in target.lulc_correspondence_class_indices if i not in target.nonchanging_class_indices] # These are the indices of classes THAT CAN EXPAND/CONTRACT
+    target.changing_lulc_correspondence_class_labels = [str(target.lulc_correspondence_dict['dst_ids_to_labels'][i]) for i in target.changing_lulc_correspondence_class_indices if i not in target.nonchanging_class_indices]
+
+    # From the changing/nonchanging class sets as defined in the lulc correspondence AND the coarse correspondence.
+    target.changing_class_indices = target.changing_coarse_correspondence_class_indices + [i for i in target.changing_lulc_correspondence_class_indices if i not in target.changing_coarse_correspondence_class_indices]
+    target.changing_class_labels = target.changing_coarse_correspondence_class_labels + [i for i in target.changing_lulc_correspondence_class_labels if i not in target.changing_coarse_correspondence_class_labels]
+
+    target.all_class_indices = target.coarse_correspondence_class_indices + [i for i in target.lulc_correspondence_class_indices if i not in target.coarse_correspondence_class_indices]
+    target.all_class_labels = target.coarse_correspondence_class_labels + [i for i in target.lulc_correspondence_class_labels if i not in target.coarse_correspondence_class_labels]
+    target.class_labels = target.all_class_labels
+
 def set_derived_attributes(p):
 
     # Resolutions come from the fine and coarse maps
@@ -642,44 +1105,7 @@ def set_derived_attributes(p):
     # p.coarse_correspondence_path = hb.get_first_extant_path(p.coarse_correspondence_path, [p.input_dir, p.base_data_dir])
     p.coarse_correspondence_dict = hb.utils.get_reclassification_dict_from_df(p.coarse_correspondence_path, 'src_id', 'dst_id', 'src_label', 'dst_label')
 
-    ## Load the indices and labels from the COARSE correspondence. We need this go get waht calsses are changing.
-    if p.coarse_correspondence_dict is not None:
-
-        coarse_dst_ids = p.coarse_correspondence_dict['dst_ids']
-        p.coarse_correspondence_class_indices = sorted([int(i) for i in coarse_dst_ids])
-
-        coarse_dst_ids_to_labels = p.coarse_correspondence_dict['dst_ids_to_labels']
-        p.coarse_correspondence_class_labels = [str(coarse_dst_ids_to_labels[i]) for i in p.coarse_correspondence_class_indices]
-
-
-    if p.lulc_correspondence_dict is not None:
-        lulc_dst_ids = p.lulc_correspondence_dict['dst_ids']
-        p.lulc_correspondence_class_indices = sorted([int(i) for i in lulc_dst_ids])
-
-        lulc_dst_ids_to_labels = p.lulc_correspondence_dict['dst_ids_to_labels']
-        p.lulc_correspondence_class_labels = [str(lulc_dst_ids_to_labels[i]) for i in p.lulc_correspondence_class_indices]
-
-    # Define the nonchanging class indices as anything in the lulc simplification classes that is not in the coarse simplification classes
-    p.nonchanging_class_indices = [int(i) for i in p.lulc_correspondence_class_indices if i not in p.coarse_correspondence_class_indices] # These are the indices of classes THAT CANNOT EXPAND/CONTRACT
-
-    # Classes a project wants protected beyond the non-changing ones: classes nothing may
-    # expand onto even though they do have a coarse demand. Empty by default. The no-demand
-    # classes are derived above; anything further is a scenario statement rather than a
-    # property of the correspondences, so it has to be named. Urban is the standing example,
-    # since it expands but built land is not un-built.
-
-    p.changing_coarse_correspondence_class_indices = [int(i) for i in p.coarse_correspondence_class_indices if i not in p.nonchanging_class_indices] # These are the indices of classes THAT CAN EXPAND/CONTRACT
-    p.changing_coarse_correspondence_class_labels = [str(p.coarse_correspondence_dict['dst_ids_to_labels'][i]) for i in p.changing_coarse_correspondence_class_indices if i not in p.nonchanging_class_indices]
-    p.changing_lulc_correspondence_class_indices = [int(i) for i in p.lulc_correspondence_class_indices if i not in p.nonchanging_class_indices] # These are the indices of classes THAT CAN EXPAND/CONTRACT
-    p.changing_lulc_correspondence_class_labels = [str(p.lulc_correspondence_dict['dst_ids_to_labels'][i]) for i in p.changing_lulc_correspondence_class_indices if i not in p.nonchanging_class_indices]
-
-    # From the changing/nonchanging class sets as defined in the lulc correspondence AND the coarse correspondence.
-    p.changing_class_indices = p.changing_coarse_correspondence_class_indices + [i for i in p.changing_lulc_correspondence_class_indices if i not in p.changing_coarse_correspondence_class_indices]
-    p.changing_class_labels = p.changing_coarse_correspondence_class_labels + [i for i in p.changing_lulc_correspondence_class_labels if i not in p.changing_coarse_correspondence_class_labels]
-
-    p.all_class_indices = p.coarse_correspondence_class_indices + [i for i in p.lulc_correspondence_class_indices if i not in p.coarse_correspondence_class_indices]
-    p.all_class_labels = p.coarse_correspondence_class_labels + [i for i in p.lulc_correspondence_class_labels if i not in p.coarse_correspondence_class_labels]
-    p.class_labels = p.all_class_labels
+    set_class_indices_from_correspondences(p)
 
     # Check if processing_resolution exists
     if not hasattr(p, 'processing_resolution'):
@@ -2387,6 +2813,54 @@ def save_provenance(provenance_path, sources, settings):
     with open(provenance_path, 'w') as f:
         json.dump({'sources': {key: describe_file_identity(path) for key, path in sources.items()}, 'settings': settings}, f, indent=2)
 
+def check_regional_targets(summary, year, must_be_met, tolerance_ha, target_labels=None):
+    """Judge a regional transition summary against its targets, from the table alone, so a cached table is judged the same way.
+
+    A region and class meets its target when its realized net change is within one pixel (tolerance_ha in the table, the
+    largest pixel in the region) plus tolerance_ha of the intended net change. The verdict is recomputed from those columns,
+    not read from target_met, so a table saved by a permissive run or an older version is judged by the same rule. A row
+    with a target whose residual or tolerance is missing or not finite has not met it: it cannot pass by failing a comparison.
+
+    Args:
+        summary (pandas.DataFrame): regional_transitions_summary.csv as written by regional_transitions.
+        year (int): named in the messages.
+        must_be_met (bool): raise instead of logging a warning when a target is missed or cannot be checked.
+        tolerance_ha (float): the numerical tolerance added to the one-pixel tolerance.
+        target_labels (list): the classes that have targets, the changing classes. When None, every row whose intended_net_ha is
+            given has one, or every row when the table has no intended_net_ha.
+
+    Raises:
+        NameError: if must_be_met and a target is missed, or the table lacks the columns needed to check it.
+    """
+    needed = ['region_id', 'class_label', 'realized_minus_intended_ha', 'tolerance_ha']
+    absent = [c for c in needed if c not in summary.columns]
+    if absent:
+        message = 'regional_transitions: the summary for ' + str(year) + ' lacks ' + ', '.join(absent) + ', so its targets cannot be checked'
+        if must_be_met:
+            raise NameError(message + ', and regional_targets_must_be_met is set.')
+        hb.log('WARNING: ' + message)
+        return
+    if target_labels is not None:
+        has_target = summary['class_label'].isin(list(target_labels)).to_numpy()
+    elif 'intended_net_ha' in summary.columns:
+        has_target = summary['intended_net_ha'].notna().to_numpy()
+    else:
+        has_target = np.ones(len(summary), dtype=bool)
+    residual = pd.to_numeric(summary['realized_minus_intended_ha'], errors='coerce').to_numpy(np.float64)
+    pixel = pd.to_numeric(summary['tolerance_ha'], errors='coerce').to_numpy(np.float64)
+    with np.errstate(invalid='ignore'):
+        met = np.isfinite(residual) & np.isfinite(pixel) & (np.abs(residual) <= pixel + tolerance_ha)
+    missed = summary[has_target & ~met]
+    if not len(missed):
+        return
+    message = 'regional_transitions: ' + str(len(missed)) + ' region and class targets missed by more than one pixel or not checkable in ' + \
+        str(year) + ': ' + ', '.join('region %d %s %+.3f ha' % (r, label, d)
+                                     for r, label, d in zip(missed['region_id'], missed['class_label'],
+                                                            pd.to_numeric(missed['realized_minus_intended_ha'], errors='coerce')))
+    if must_be_met:
+        raise NameError(message)
+    hb.log('WARNING: ' + message)
+
 def prepare_allocation_coefficients(p, df, calibration_parameters_path):
     """Make a read coefficient table the one this run allocates with: check its class scheme, rebuild the presence
     constraints for this scenario and point every layer at this run's own files.
@@ -2776,6 +3250,1085 @@ def summarize_regional_transitions(matrix, stock_before, stock_after, intended, 
                             'intended_net_ha': target, 'realized_minus_intended_ha': gain - loss - target,
                             'disallowed_gain_ha': violation})
     return pd.DataFrame(transitions), pd.DataFrame(summary)
+
+def sum_fine_classes_to_coarse(lulc_array, ha_array, class_ids, ratio, lulc_ndv):
+    """Sum fine pixel hectares per class into coarse cells, so stocks are areas and never modal or averaged codes.
+
+    Args:
+        lulc_array (ndarray): fine class codes, shape a whole number of coarse cells.
+        ha_array (ndarray): hectares of each fine pixel, same shape.
+        class_ids (list): class codes to sum.
+        ratio (int): fine pixels along one side of a coarse cell.
+        lulc_ndv (int): the nodata code of lulc_array; those pixels count in no stock.
+
+    Returns:
+        tuple: class hectares (len(class_ids), coarse rows, coarse cols) and valid hectares (coarse rows, coarse cols).
+    """
+    from hazelbean.calculation_core.aspect_ratio_array_functions import upscale_retaining_sum
+    valid = lulc_array != lulc_ndv
+    if not np.all(np.isfinite(ha_array[valid])) or np.any(ha_array[valid] < 0):
+        raise NameError('Pixel hectares under valid land-cover pixels must be finite and >= 0.')
+    valid_ha = np.ascontiguousarray(np.where(valid, ha_array, 0.0), dtype=np.float64)
+    class_ha = np.stack([upscale_retaining_sum(np.ascontiguousarray(np.where(lulc_array == class_id, valid_ha, 0.0)), ratio)
+                         for class_id in class_ids])
+    return class_ha, upscale_retaining_sum(valid_ha, ratio)
+
+def capped_proportional_fill(demand, caps, capacity):
+    """Share one capacity between classes in proportion to their demand, no class above its own cap.
+
+    A class that reaches its demand or its cap stops taking, and the rest of the capacity is shared again among the
+    others, so a capped class leaves no capacity unused. Without binding caps this is the plain proportional share.
+    It is a fill, not an optimizer: no class is favoured and the result does not depend on class order.
+
+    Args:
+        demand (ndarray): (n_classes,) hectares asked, >= 0.
+        caps (ndarray): (n_classes,) the most each class may take, >= 0.
+        capacity (float): hectares available to all classes together, >= 0.
+
+    Returns:
+        ndarray: (n_classes,) hectares given to each class.
+    """
+    demand = np.asarray(demand, dtype=np.float64)
+    limit = np.minimum(demand, np.asarray(caps, dtype=np.float64))
+    given = np.zeros_like(demand)
+    remaining = float(capacity)
+    for _ in range(len(demand) + 1):
+        open_classes = (limit - given > 1e-12) & (demand > 0)
+        if remaining <= 1e-12 or not open_classes.any():
+            break
+        share = np.where(open_classes, demand, 0.0)
+        offer = remaining * share / share.sum()
+        give = np.minimum(offer, limit - given)
+        given += give
+        remaining -= give.sum()
+    return given
+
+def round_budgets_to_whole_pixels(budgets, pixel_ha, region_ids, losable_pixels, receivable_pixels, any_receivable_pixels, gain_preference):
+    """Round each coarse cell's signed budgets to whole pixels so that each region's totals are kept, not lost cell by cell.
+
+    The net-change allocator places whole pixels in each coarse cell and accepts a cell within one pixel of its request, so a request
+    below a pixel in many cells is met in each cell and lost in the region. Here every budget becomes a whole number of the cell's pixels,
+    the floor or the ceiling of what it asked, so a cell moves at most one pixel per class from its budget. In each cell the pixels the
+    gaining classes take are exactly the pixels the losing classes give, a class never loses more pixels than it may lose there nor gains
+    more than it may take, and the gaining classes together gain no more than the land any of them may take.
+
+    Within those limits, which cells round up is chosen per region by two integer programs. The first keeps each class's regional total
+    as close as whole pixels allow: the sum over classes of the absolute difference, in hectares, between the rounded and the given
+    regional total. The second, among the roundings that are that close, rounds up where the budget was nearest the next pixel, then where
+    the class prefers to gain (gain_preference) or holds more pixels it may lose, then in the cell listed first. The from-to split inside
+    a cell is not chosen here: the allocator's own rule does that.
+
+    Experimental and not signed off. A pixel's hectares are the cell's mean, as the allocator converts hectares to pixels, so where pixels of
+    one cell differ in area the pixels the allocator picks can differ from the mean, and the realized regional total can then differ from the
+    rounded one by more than a pixel. The constraint matrices are dense, cells by fractional budgets, so memory grows with the square of a
+    region's fractional cells.
+
+    Args:
+        budgets (ndarray): (n_classes, rows, cols) signed hectares per class and coarse cell, each cell balanced.
+        pixel_ha (ndarray): (rows, cols) mean hectares of the pixels that may change in each cell.
+        region_ids (ndarray): (rows, cols) integer region ids; 0 is no region.
+        losable_pixels (ndarray): (n_classes, rows, cols) pixels of each class some gaining class may take.
+        receivable_pixels (ndarray): (n_classes, rows, cols) pixels each class may take.
+        any_receivable_pixels (ndarray): (rows, cols) pixels any gaining class may take, each counted once.
+        gain_preference (ndarray): (n_classes, rows, cols) each class's preference for gaining in a cell, >= 0.
+
+    Returns:
+        dict: 'budgets' (n_classes, rows, cols) the rounded hectares, 'pixels' the same in whole pixels, and 'residual'
+            (n_classes, n_regions + 1) the rounded minus the given regional total in hectares.
+
+    Raises:
+        NameError: if a cell does not balance, a cell with no open pixel has a budget, or no rounding fits the limits.
+    """
+    from scipy.optimize import milp, LinearConstraint, Bounds
+    budgets = np.asarray(budgets, dtype=np.float64)
+    n = budgets.shape[0]
+    regions = np.asarray(region_ids).astype(np.int64)
+    pixels = np.zeros(budgets.shape, dtype=np.int64)
+    residual = np.zeros((n, int(regions.max(initial=0)) + 1))
+    for region in [int(r) for r in np.unique(regions) if r > 0]:
+        rows, cols = np.nonzero(regions == region)
+        area = pixel_ha[rows, cols].astype(np.float64)
+        given = budgets[:, rows, cols]
+        if np.any((area <= 0) & np.any(given != 0, axis=0)):
+            raise NameError('Region ' + str(region) + ' has a budget in a coarse cell with no pixel that may change.')
+        exact = np.divide(given, area, out=np.zeros_like(given), where=area > 0)
+        if np.abs(exact.sum(axis=0)).max(initial=0.0) > 1e-6:
+            raise NameError('Region ' + str(region) + ': a coarse cell gains more pixels than it loses, so it cannot be rounded to whole pixels.')
+        floor = np.floor(exact + 1e-9)
+        fraction = exact - floor
+        free = fraction > 1e-9
+        k_of, c_of = np.nonzero(free)
+        n_free = len(k_of)
+        if n_free == 0:
+            pixels[:, rows, cols] = floor.astype(np.int64)
+            residual[:, region] = (floor * area).sum(axis=1) - given.sum(axis=1)
+            continue
+        lower, upper = np.zeros(n_free), np.ones(n_free)
+        losable, receivable = losable_pixels[:, rows, cols], receivable_pixels[:, rows, cols]
+        for v, (k, c) in enumerate(zip(k_of, c_of)):
+            if exact[k, c] > 0 and floor[k, c] + 1 > receivable[k, c]:
+                upper[v] = 0
+            if exact[k, c] < 0 and -floor[k, c] > losable[k, c]:
+                lower[v] = 1
+        fixed_over = ((exact > 0) & (floor > receivable)) | ((exact < 0) & (-floor - free > losable))
+        if np.any(fixed_over) or np.any(lower > upper):
+            raise NameError('Region ' + str(region) + ': rounding a budget to whole pixels needs more pixels than a cell may give or take.')
+        # Variables: one 0/1 per budget that may round up, then one hectare deviation per class.
+        n_cells = len(rows)
+        balance = np.zeros((n_cells, n_free + n))
+        balance[c_of, np.arange(n_free)] = 1
+        gaining = exact > 0
+        shared = np.zeros((n_cells, n_free + n))
+        shared[c_of[gaining[k_of, c_of]], np.flatnonzero(gaining[k_of, c_of])] = 1
+        shared_room = any_receivable_pixels[rows, cols] - np.where(gaining, floor, 0).sum(axis=0)
+        given_total = given.sum(axis=1)
+        floor_total = (floor * area).sum(axis=1)
+        deviation = np.zeros((n, n_free + n))
+        deviation[k_of, np.arange(n_free)] = area[c_of]
+        above, below = deviation.copy(), -deviation
+        above[np.arange(n), n_free + np.arange(n)] = -1
+        below[np.arange(n), n_free + np.arange(n)] = -1
+        constraints = [LinearConstraint(balance, -floor.sum(axis=0), -floor.sum(axis=0)),
+                       LinearConstraint(shared, -np.inf, shared_room),
+                       LinearConstraint(above, -np.inf, given_total - floor_total),
+                       LinearConstraint(below, -np.inf, floor_total - given_total)]
+        integrality = np.concatenate([np.ones(n_free), np.zeros(n)])
+        bounds = Bounds(np.concatenate([lower, np.zeros(n)]), np.concatenate([upper, np.full(n, np.inf)]))
+        options = {'mip_rel_gap': 0.0}
+        closest = milp(np.concatenate([np.zeros(n_free), np.ones(n)]), constraints=constraints, integrality=integrality, bounds=bounds,
+                       options=options)
+        if not closest.success:
+            raise NameError('Region ' + str(region) + ': no rounding to whole pixels fits the cells\' limits (' + closest.message + ').')
+        # Ties: nearest the next pixel first, then the preferred cell, then the cell listed first. The tie terms sum to less than 1e-6.
+        preference = np.where(exact > 0, gain_preference[:, rows, cols], losable)[k_of, c_of]
+        rank = np.empty(n_free)
+        rank[np.lexsort((c_of, -preference))] = np.arange(n_free)
+        cost = np.concatenate([1.0 - 2.0 * fraction[k_of, c_of] + 1e-6 * rank / n_free, np.zeros(n)])
+        keep = LinearConstraint(np.concatenate([np.zeros(n_free), np.ones(n)])[None], -np.inf, closest.fun + 1e-7 * max(1.0, abs(closest.fun)))
+        nearest = milp(cost, constraints=constraints + [keep], integrality=integrality, bounds=bounds, options=options)
+        if not nearest.success:
+            raise NameError('Region ' + str(region) + ': rounding to whole pixels failed (' + nearest.message + ').')
+        up = np.zeros(exact.shape)
+        up[k_of, c_of] = np.round(nearest.x[:n_free])
+        rounded = (floor + up).astype(np.int64)
+        pixels[:, rows, cols] = rounded
+        residual[:, region] = (rounded * area).sum(axis=1) - given_total
+    return {'budgets': pixels * pixel_ha[None].astype(np.float64), 'pixels': pixels, 'residual': residual}
+
+def route_residual_to_adjacent_cells(targets, capacity, region_ids, weights, neighborhood, zero_weight_cells, class_capacity=None):
+    """Keep each coarse cell's expansion targets where they fit, and move only the excess to nearby cells of its region.
+
+    In each cell, the targets of all classes share one eligible capacity. Where they exceed it, every class keeps the
+    same fraction of its target, and the rest is the residual. The residual moves outwards ring by ring. Ring n of a
+    source cell is every cell n steps away along cells of the same region, so it never crosses into another region
+    or through a cell with no region, and a zero-capacity cell of the same region passes the path on. All sources
+    take a ring at the same time. Inside a ring, the cells with positive weight for the class are offered the residual
+    in proportion to their weight. When zero_weight_cells is 'after_positive', zero-weight cells of the same ring are
+    then offered what is left, in proportion to their spare capacity. Where offers exceed a cell's spare capacity,
+    each is cut by the same fraction, so the result does not depend on class or cell order. Residual that no
+    reachable cell can take stays unplaced at its source cell, and the caller decides what to do with it. The stopping tolerance, 1e-9 of the largest capacity,
+    only ends the loop: whatever residual is left, however small, is reported in 'unplaced', and hectares are
+    checked to be conserved per region and class to 1e-9 ha.
+
+    Args:
+        targets (ndarray): (n_classes, rows, cols) expansion hectares, all >= 0.
+        capacity (ndarray): (rows, cols) eligible hectares a cell can give to all classes together, >= 0.
+        region_ids (ndarray): (rows, cols) integer region ids; 0 is no region.
+        weights (ndarray): (n_classes, rows, cols) preference for receiving residual, >= 0.
+        neighborhood (str): 'rook' (4 neighbours) or 'queen' (8 neighbours).
+        zero_weight_cells (str): 'after_positive' or 'never'.
+        class_capacity (ndarray): optional (n_classes, rows, cols), the most each class may take in each cell, >= 0.
+            When given, a class keeps and receives no more than this, a cell where it is used up is not offered that
+            class's residual, and the cell's shared capacity is filled with capped_proportional_fill so a capped class
+            leaves its share to the others. When None, the result is the plain proportional one above.
+
+    Returns:
+        dict: 'targets' the routed targets, 'initial' the part kept in place, 'unplaced' residual left at its source
+            cell, all (n_classes, rows, cols), and 'rings' the furthest ring that received residual.
+
+    Raises:
+        NameError: on negative inputs, mismatched shapes, unknown options, targets outside every region, or if
+            routing failed to conserve hectares per region and class.
+    """
+    targets = np.asarray(targets, dtype=np.float64)
+    capacity = np.asarray(capacity, dtype=np.float64)
+    weights = np.asarray(weights, dtype=np.float64)
+    region_ids = np.asarray(region_ids)
+    if targets.ndim != 3 or targets.shape != weights.shape or targets.shape[1:] != capacity.shape or capacity.shape != region_ids.shape:
+        raise NameError('targets and weights must be (n_classes, rows, cols), and capacity and region_ids (rows, cols).')
+    if not (np.all(np.isfinite(targets)) and np.all(np.isfinite(capacity)) and np.all(np.isfinite(weights))):
+        raise NameError('targets, capacity and weights must be finite. NaN or infinite capacity is not usable land.')
+    if np.any(targets < 0) or np.any(capacity < 0) or np.any(weights < 0):
+        raise NameError('targets, capacity and weights must be >= 0. Signed targets need a contraction rule first.')
+    offsets = {'rook': [(-1, 0), (1, 0), (0, -1), (0, 1)],
+               'queen': [(-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1)]}
+    if neighborhood not in offsets:
+        raise NameError('neighborhood must be rook or queen, not ' + str(neighborhood))
+    if zero_weight_cells not in ('after_positive', 'never'):
+        raise NameError('zero_weight_cells must be after_positive or never, not ' + str(zero_weight_cells))
+    if np.any(targets.sum(axis=0)[region_ids == 0] > 0):
+        raise NameError('Expansion targets in cells outside every region.')
+
+    epsilon = 1e-9 * max(1.0, float(capacity.max(initial=0.0)))
+    demand = targets.sum(axis=0)
+    if class_capacity is None:
+        kept_fraction = np.where(demand > capacity, capacity / np.where(demand > 0, demand, 1.0), 1.0)
+        initial = targets * kept_fraction
+        class_spare = None
+    else:
+        class_capacity = np.asarray(class_capacity, dtype=np.float64)
+        if class_capacity.shape != targets.shape or not np.all(np.isfinite(class_capacity)) or np.any(class_capacity < 0):
+            raise NameError('class_capacity must be finite, >= 0 and shaped like targets.')
+        initial = np.zeros_like(targets)
+        for r, c in zip(*np.nonzero(demand > 0)):
+            initial[:, r, c] = capped_proportional_fill(targets[:, r, c], class_capacity[:, r, c], capacity[r, c])
+        class_spare = np.maximum(class_capacity - initial, 0.0)
+    residual = targets - initial
+    spare = np.maximum(capacity - initial.sum(axis=0), 0.0)
+    routed = initial.copy()
+    n_classes, n_rows, n_cols = targets.shape
+
+    sources = [(r, c) for r, c in zip(*np.nonzero(residual.sum(axis=0) > epsilon))]
+    visited = {source: {source} for source in sources}
+    frontier = {source: [source] for source in sources}
+    furthest_ring = 0
+    ring = 0
+    while sources:
+        ring += 1
+        ring_cells = {}
+        for source in sources:
+            region = region_ids[source]
+            next_frontier = []
+            for r, c in frontier[source]:
+                for dr, dc in offsets[neighborhood]:
+                    cell = (r + dr, c + dc)
+                    if 0 <= cell[0] < n_rows and 0 <= cell[1] < n_cols and cell not in visited[source] and region_ids[cell] == region:
+                        visited[source].add(cell)
+                        next_frontier.append(cell)
+            frontier[source] = next_frontier
+            ring_cells[source] = next_frontier
+        tiers = ['positive', 'zero'] if zero_weight_cells == 'after_positive' else ['positive']
+        for tier in tiers:
+            for _ in range(n_rows * n_cols + 1):
+                offers = []
+                for source in sources:
+                    for k in range(n_classes):
+                        if residual[k][source] <= epsilon:
+                            continue
+                        cells = [cell for cell in ring_cells[source] if spare[cell] > epsilon
+                                 and (class_spare is None or class_spare[k][cell] > epsilon)
+                                 and ((weights[k][cell] > 0) if tier == 'positive' else (weights[k][cell] == 0))]
+                        if not cells:
+                            continue
+                        shares = np.array([weights[k][cell] if tier == 'positive' else spare[cell] for cell in cells])
+                        for cell, share in zip(cells, shares / shares.sum()):
+                            offers.append((source, k, cell, residual[k][source] * share))
+                if not offers:
+                    break
+                offered = {}
+                for _, k, cell, amount in offers:
+                    offered.setdefault(cell, np.zeros(n_classes))[k] += amount
+                fraction = {}
+                for cell, by_class in offered.items():
+                    if class_spare is None:
+                        fraction[cell] = np.full(n_classes, min(1.0, spare[cell] / by_class.sum()))
+                    else:
+                        taken = capped_proportional_fill(by_class, class_spare[:, cell[0], cell[1]], spare[cell])
+                        fraction[cell] = np.where(by_class > 0, taken / np.where(by_class > 0, by_class, 1.0), 0.0)
+                for source, k, cell, amount in offers:
+                    accepted = amount * fraction[cell][k]
+                    routed[k][cell] += accepted
+                    residual[k][source] -= accepted
+                    if class_spare is not None:
+                        class_spare[k][cell] = max(class_spare[k][cell] - accepted, 0.0)
+                    furthest_ring = max(furthest_ring, ring)
+                for cell, by_class in offered.items():
+                    spare[cell] = max(spare[cell] - float((by_class * fraction[cell]).sum()), 0.0)
+        sources = [source for source in sources if residual[:, source[0], source[1]].sum() > epsilon and frontier[source]]
+
+    unplaced = residual
+    for region in np.unique(region_ids[region_ids != 0]):
+        in_region = region_ids == region
+        before = targets[:, in_region].sum(axis=1)
+        after = routed[:, in_region].sum(axis=1) + unplaced[:, in_region].sum(axis=1)
+        if not np.allclose(before, after, rtol=1e-12, atol=1e-9):
+            raise NameError('Routing did not conserve hectares in region ' + str(region) + ': ' + str(before) + ' vs ' + str(after))
+    return {'targets': routed, 'initial': initial, 'unplaced': unplaced, 'rings': furthest_ring}
+
+def route_signed_budgets_to_adjacent_cells(signed_targets, class_ha, region_ids, gain_weights, loss_weights, neighborhood, zero_weight_cells,
+                                           gain_class_capacity=None, gain_shared_capacity=None):
+    """Turn signed coarse targets into budgets each cell can pay from its own land, moving only the excess to nearby cells.
+
+    Losses are placed first. A class cannot lose more hectares in a cell than it holds there, so the part of a loss
+    above the class's stock in that cell moves outwards to cells of the same region that still hold the class, split
+    within a ring by loss_weights. Gains are placed second. Each cell may gain only what it loses, so the hectares
+    lost in a cell are that cell's capacity for gains, shared by all gaining classes, and the
+    part of the gains above it moves outwards the same way, split within a ring by each class's own gain_weights
+    (for example the LuccME preference signal), not by capacity. Each class's gain and loss are then netted per cell.
+
+    When a region's gains and losses balance and nothing is left unplaced, every cell's budgets sum to zero, because
+    no cell gains more than it loses and the totals are equal. Hectares that no reachable cell can take are reported
+    at their source cell, never scaled away.
+
+    Args:
+        signed_targets (ndarray): (n_classes, rows, cols) net hectares per class and coarse cell, gains positive.
+        class_ha (ndarray): (n_classes, rows, cols) hectares of each class in each coarse cell, summed from the fine map.
+        region_ids (ndarray): (rows, cols) integer region ids; 0 is no region.
+        gain_weights (ndarray): (n_classes, rows, cols) each class's preference for receiving moved gains, >= 0.
+        loss_weights (ndarray): (n_classes, rows, cols) each class's preference for receiving moved losses, >= 0.
+        neighborhood (str): 'rook' or 'queen', as in route_residual_to_adjacent_cells.
+        zero_weight_cells (str): 'after_positive' or 'never', as in route_residual_to_adjacent_cells.
+        gain_class_capacity (ndarray): optional (n_classes, rows, cols), the land each class may take in each cell.
+            Gains are then kept and moved only where their class may take land, so a cell that cannot take a class
+            passes that class's gain on to cells that can.
+        gain_shared_capacity (ndarray): optional (rows, cols), the land any gaining class may take in each cell, each
+            pixel counted once. A cell's gain capacity is then the smaller of this and its placed losses.
+
+    Returns:
+        dict: 'budgets' (n_classes, rows, cols) the signed hectares to allocate; 'unplaced_loss' and 'unplaced_gain'
+            (n_classes, rows, cols) hectares left at their source cell; 'cell_balance' (rows, cols) the sum of each
+            cell's budgets, positive where the cell gains more than it loses.
+
+    Raises:
+        NameError: on mismatched shapes, non-finite values or negative stocks, and as route_residual_to_adjacent_cells.
+    """
+    signed_targets = np.asarray(signed_targets, dtype=np.float64)
+    class_ha = np.asarray(class_ha, dtype=np.float64)
+    gain_weights = np.asarray(gain_weights, dtype=np.float64)
+    loss_weights = np.asarray(loss_weights, dtype=np.float64)
+    if signed_targets.ndim != 3 or not (signed_targets.shape == class_ha.shape == gain_weights.shape == loss_weights.shape):
+        raise NameError('signed_targets, class_ha, gain_weights and loss_weights must all be (n_classes, rows, cols).')
+    if not (np.all(np.isfinite(signed_targets)) and np.all(np.isfinite(class_ha))) or np.any(class_ha < 0):
+        raise NameError('signed_targets must be finite, and class_ha finite and >= 0.')
+    losses = np.maximum(-signed_targets, 0.0)
+    gains = np.maximum(signed_targets, 0.0)
+    placed_losses = np.zeros_like(losses)
+    unplaced_loss = np.zeros_like(losses)
+    for k in range(losses.shape[0]):
+        if np.any(losses[k] > 0):
+            routed = route_residual_to_adjacent_cells(losses[k:k + 1], class_ha[k], region_ids, loss_weights[k:k + 1], neighborhood, zero_weight_cells)
+            placed_losses[k] = routed['targets'][0]
+            unplaced_loss[k] = routed['unplaced'][0]
+    gain_capacity = placed_losses.sum(axis=0)
+    if gain_shared_capacity is not None:
+        gain_capacity = np.minimum(gain_capacity, np.asarray(gain_shared_capacity, dtype=np.float64))
+    routed = route_residual_to_adjacent_cells(gains, gain_capacity, region_ids, gain_weights, neighborhood, zero_weight_cells,
+                                              class_capacity=gain_class_capacity)
+    budgets = routed['targets'] - placed_losses
+    return {'budgets': budgets, 'unplaced_loss': unplaced_loss, 'unplaced_gain': routed['unplaced'], 'cell_balance': budgets.sum(axis=0)}
+
+def placement_constraint_layers(p, calibration_path, task_name):
+    """The multiplicative layers allocation applies, prepared exactly as allocation_zones prepares the coefficient table.
+
+    Args:
+        p (ProjectFlow): the run.
+        calibration_path (str): from resolve_calibration_parameters_path.
+        task_name (str): named in the error.
+
+    Returns:
+        tuple: layer names, resolved layer paths and coefficients (class by layer), as feasibility_constraint_layers.
+
+    Raises:
+        NameError: if a layer file is missing, and as feasibility_constraint_layers.
+    """
+    coefficients_df = prepare_allocation_coefficients(p, pd.read_csv(calibration_path), calibration_path)
+    layer_names, layer_paths, layer_coefficients = feasibility_constraint_layers(coefficients_df, p.changing_class_labels)
+    possible_dirs = [p.intermediate_dir, p.fine_processed_inputs_dir, p.input_dir, p.base_data_dir]
+    layer_paths = [p.get_path(path, possible_dirs=possible_dirs) for path in layer_paths]
+    missing = [path for path in layer_paths if not hb.path_exists(path)]
+    if missing:
+        raise NameError(task_name + ' cannot run ' + str(p.year) + ' without the constraint layers: ' + ', '.join(missing))
+    return layer_names, layer_paths, layer_coefficients
+
+def apportion_whole_cells(areas, n_cells):
+    """Whole cells per class, in proportion to areas and summing to n_cells. Largest remainders first, then the larger area, then the class listed first."""
+    areas = np.asarray(areas, dtype=np.float64)
+    if n_cells == 0 or areas.sum() <= 0:
+        return np.zeros(len(areas), dtype=np.int64)
+    exact = areas / areas.sum() * n_cells
+    cells = np.floor(exact).astype(np.int64)
+    order = np.lexsort((np.arange(len(areas)), -areas, -np.round(exact - cells, 9)))
+    cells[order[:n_cells - cells.sum()]] += 1
+    return cells
+
+def split_losses_among_gains(loss_cells, gain_cells):
+    """From-to cells with every row sum equal to loss_cells and every column sum equal to gain_cells, each pair in proportion to both.
+
+    Whole cells are given first. The cells left over go to the pairs with the largest remainders, as long as both classes still need one.
+    Equal remainders go to the larger pair, then to the pair listed first.
+
+    Args:
+        loss_cells (array): cells each class gives up, 0 for a class that does not shrink.
+        gain_cells (array): cells each class gains, with the same total. No class may both gain and lose.
+
+    Returns:
+        array: (n_classes, n_classes) whole cells from the row class to the column class.
+    """
+    loss_cells, gain_cells = np.asarray(loss_cells, dtype=np.int64), np.asarray(gain_cells, dtype=np.int64)
+    total = loss_cells.sum()
+    if total != gain_cells.sum() or np.any((loss_cells > 0) & (gain_cells > 0)):
+        raise NameError('Gains and losses must have the same total, and no class may be in both.')
+    if total == 0:
+        return np.zeros((len(loss_cells), len(loss_cells)), dtype=np.int64)
+    exact = np.outer(loss_cells, gain_cells) / total
+    flows = np.floor(exact + 1e-9).astype(np.int64)
+    rows, columns = loss_cells - flows.sum(axis=1), gain_cells - flows.sum(axis=0)
+    remainder = np.round(exact - flows, 9).ravel()
+    order = np.lexsort((np.arange(len(remainder)), -exact.ravel(), -remainder))
+    # One round can leave more than one cell due between the same pair.
+    while rows.any():
+        for pair in order:
+            i, j = divmod(int(pair), len(loss_cells))
+            if rows[i] > 0 and columns[j] > 0:
+                flows[i, j] += 1
+                rows[i] -= 1
+                columns[j] -= 1
+    return flows
+
+def placeable_flows(loss_cells, gain_cells, preferred, group_donor, group_can_become, group_size):
+    """The from-to cells nearest to preferred that can be placed, among those that place the most cells.
+
+    Cells of one donor class that can become the same classes form a group. The largest placement is found first, then, at that size, the smallest
+    total deviation from preferred. Where several solutions are equally near, the solver picks one, so this can depend on class order.
+
+    Args:
+        preferred (array): (n_classes, n_classes) from-to cells to stay near.
+        group_donor (array): class position of each group.
+        group_can_become (array): (n_groups, n_classes) True where the group's cells may become the class.
+        group_size (array): cells in each group.
+
+    Returns:
+        tuple: (n_classes, n_classes) whole cells, and the largest number of cells any assignment can place.
+    """
+    from scipy.optimize import linprog
+    n = len(loss_cells)
+    pairs = [(g, j) for g in range(len(group_size)) for j in range(n) if group_can_become[g, j] and loss_cells[group_donor[g]] > 0 and gain_cells[j] > 0]
+    if not pairs:
+        return np.zeros((n, n), dtype=np.int64), 0
+    donor = np.array([group_donor[g] for g, _ in pairs])
+    group, receiver = np.array([g for g, _ in pairs]), np.array([j for _, j in pairs])
+    limits = np.vstack([group == g for g in range(len(group_size))] + [donor == i for i in range(n)] + [receiver == j for j in range(n)]).astype(float)
+    bounds = np.concatenate([group_size, loss_cells, gain_cells]).astype(float)
+    largest = int(round(-linprog(-np.ones(len(pairs)), A_ub=limits, b_ub=bounds, method='highs').fun))
+    # Deviations above and below preferred for each from-to pair follow the placement variables.
+    n_pairs = n * n
+    flow_of = np.zeros((n_pairs, len(pairs)))
+    flow_of[donor * n + receiver, np.arange(len(pairs))] = 1
+    cost = np.concatenate([np.zeros(len(pairs)), np.ones(2 * n_pairs)])
+    equal = np.vstack([np.hstack([flow_of, -np.eye(n_pairs), np.eye(n_pairs)]), np.concatenate([np.ones(len(pairs)), np.zeros(2 * n_pairs)])])
+    solution = linprog(cost, A_ub=np.hstack([limits, np.zeros((len(limits), 2 * n_pairs))]), b_ub=bounds, A_eq=equal,
+                       b_eq=np.concatenate([preferred.ravel().astype(float), [largest]]), method='highs')
+    flows = flow_of @ solution.x[:len(pairs)]
+    if np.abs(flows - np.round(flows)).max() > 1e-6:
+        raise NameError('The solver returned a split that is not in whole cells.')
+    return np.round(flows).astype(np.int64).reshape(n, n), largest
+
+# Numerical settings for the prior-based from-to rules. Every value is an argument of the functions below; these are only the defaults.
+PRIOR_SHARE_NUMERICS = {
+    'alpha': 0.05,                       # weight of the proportional shares mixed into the historical shares
+    'fit_tolerance_counts': 1e-9,        # largest margin residual of the count fit, in cells
+    'fit_tolerance_normalized': 1e-10,   # largest margin residual of the hectare fit, as a share of the total
+    'max_iterations': 10000,             # row-then-column scalings before the fit is reported as not converged
+    'snap_tolerance': 1e-8,              # cells within this of a whole number are first treated as that whole number
+    'equal_total_tolerance': 1e-9,       # hectare totals within this share of each other are treated as equal for the hectare fit
+}
+
+def pair_support(donor, can_become, n_classes):
+    """Which class may give cells to which, from the groups of interchangeable cells.
+
+    Args:
+        donor (array): class position of each group.
+        can_become (array): (n_groups, n_classes) whether the group's cells may become the class.
+        n_classes (int): number of classes.
+
+    Returns:
+        array: (n_classes, n_classes) True where at least one cell of the row class may become the column class. The diagonal is False.
+    """
+    support = np.zeros((n_classes, n_classes), dtype=bool)
+    for g, i in enumerate(donor):
+        support[i] |= np.asarray(can_become[g], dtype=bool)
+    np.fill_diagonal(support, False)
+    return support
+
+def transition_prior(loss, gain, support, history=None, alpha=1.0):
+    """Preferred from-to amounts: each losing class split among the gaining classes it may become.
+
+    The proportional shares b split a donor's loss in proportion to the gains of the receivers it may become. The historical shares h split it in
+    proportion to the pooled gross historical transitions from that donor to those receivers, renormalized over them. A donor with no historical
+    transition to any of its current receivers takes h = b and is flagged. The prior is loss * (b + (1 - alpha) * (h - b)), which is
+    (1 - alpha) * h + alpha * b written so that alpha = 1, or h = b, gives b exactly. With history None, h = b for every donor.
+
+    Args:
+        loss (array): hectares (or cells) each class loses, 0 for a class that does not lose.
+        gain (array): hectares (or cells) each class gains.
+        support (array): (n_classes, n_classes) where the row class may become the column class (see pair_support).
+        history (array): (n_classes, n_classes) pooled gross historical transition hectares, row class to column class, never net of the reverse
+            flow. Only off-diagonal entries on the current support are used. None for the proportional prior.
+        alpha (float): weight of the proportional shares, in [0, 1].
+
+    Returns:
+        tuple: (n_classes, n_classes) prior, (n_classes,) True where a donor fell back to the proportional shares, (n_classes,) True where a losing
+            class has no receiver it may become.
+    """
+    loss, gain = np.asarray(loss, dtype=np.float64), np.asarray(gain, dtype=np.float64)
+    if not 0.0 <= alpha <= 1.0:
+        raise NameError('alpha must be between 0 and 1, not ' + str(alpha))
+    if history is not None:
+        history = np.asarray(history, dtype=np.float64)
+        if history.shape != support.shape or not np.all(np.isfinite(history)) or np.any(history < 0):
+            raise NameError('history must be a finite, non-negative (n_classes, n_classes) array of gross transitions.')
+    n = len(loss)
+    allowed = support & (loss[:, None] > 0) & (gain[None, :] > 0)
+    proportional, historical = np.zeros((n, n)), np.zeros((n, n))
+    fallback, unsupported = np.zeros(n, dtype=bool), np.zeros(n, dtype=bool)
+    for i in np.flatnonzero(loss > 0):
+        receivers = allowed[i]
+        if not receivers.any():
+            unsupported[i] = True
+            continue
+        proportional[i, receivers] = gain[receivers] / gain[receivers].sum()
+        evidence = None if history is None else history[i, receivers]
+        if evidence is None or evidence.sum() <= 0:
+            historical[i] = proportional[i]
+            fallback[i] = history is not None
+        else:
+            historical[i, receivers] = evidence / evidence.sum()
+    prior = loss[:, None] * (proportional + (1.0 - alpha) * (historical - proportional))
+    return prior, fallback, unsupported
+
+def exact_max_flow(capacity, source, sink):
+    """Maximum flow by shortest augmenting paths, in exact arithmetic (int or Fraction capacities).
+
+    Args:
+        capacity (dict): {(from_node, to_node): capacity}.
+
+    Returns:
+        tuple: the flow value and {(from_node, to_node): flow}.
+    """
+    from collections import deque
+    residual, neighbours = dict(capacity), {}
+    for u, v in capacity:
+        residual.setdefault((v, u), 0)
+        neighbours.setdefault(u, set()).add(v)
+        neighbours.setdefault(v, set()).add(u)
+    value = 0
+    while True:
+        parent, queue = {source: None}, deque([source])
+        while queue and sink not in parent:
+            u = queue.popleft()
+            for v in sorted(neighbours.get(u, ()), key=str):
+                if v not in parent and residual[(u, v)] > 0:
+                    parent[v] = u
+                    queue.append(v)
+        if sink not in parent:
+            return value, {e: capacity[e] - residual[e] for e in capacity}
+        path, v = [], sink
+        while parent[v] is not None:
+            path.append((parent[v], v))
+            v = parent[v]
+        push = min(residual[e] for e in path)
+        for u, v in path:
+            residual[(u, v)] -= push
+            residual[(v, u)] += push
+        value += push
+
+def support_feasibility(row, column, support, equal_total_tolerance=PRIOR_SHARE_NUMERICS['equal_total_tolerance']):
+    """Whether the margins can be met on the support, and the largest flow each supported edge can carry, both decided exactly.
+
+    The margins are converted to exact fractions (a float is a fraction exactly), so no solver tolerance decides anything. Feasibility is a maximum
+    flow. An edge's largest flow is what a feasible flow already puts on it plus the most that can circulate back from its column to its row, down
+    edges that carry flow and up any supported edge. An edge whose largest flow is exactly zero is removed: no flow that meets the margins uses it.
+    Totals that differ by at most equal_total_tolerance of the larger are made equal by scaling the columns to the row total, and the change is
+    returned. Larger differences are infeasible. Where the largest flow falls short of the total by at most equal_total_tolerance of it, the margins
+    miss a cut the support makes tight only by rounding, and the status is 'numerical failure': nothing shows the margins cannot be met. Whole-cell
+    margins below 1 / equal_total_tolerance cells fall short by at least one cell, so they are never a numerical failure.
+
+    Args:
+        row (array): row margins (losses), non-negative.
+        column (array): column margins (gains), non-negative.
+        support (array): (n_rows, n_columns) where flow is permitted.
+
+    Returns:
+        dict: status ('feasible', 'infeasible' or 'numerical failure'), reduced_support (the support without edges that carry nothing),
+            forced_zero (list of (row, column) edges removed), largest_share ({edge: largest flow as a share of the total}), total_adjustment (row
+            total minus column total, before scaling), detail (str).
+    """
+    from fractions import Fraction
+    exact = lambda values: [Fraction(int(v)) if isinstance(v, (int, np.integer)) else Fraction(float(v)) for v in values]
+    row, column = exact(row), exact(column)
+    total, column_total = sum(row), sum(column)
+    result = {'status': 'feasible', 'reduced_support': np.zeros(support.shape, dtype=bool), 'forced_zero': [], 'largest_share': {},
+              'total_adjustment': 0.0, 'detail': ''}
+    if total == 0 and column_total == 0:
+        return dict(result, detail='zero total')
+    if column_total == 0 or abs(total - column_total) > Fraction(equal_total_tolerance) * max(total, column_total):
+        return dict(result, status='infeasible', detail='row and column totals differ')
+    result['total_adjustment'] = float(total - column_total)
+    column = [c * total / column_total for c in column]
+    edges = [(int(i), int(j)) for i, j in np.argwhere(support) if row[i] > 0 and column[j] > 0]
+    unbounded = 2 * total + 1
+    capacity = {('source', ('row', i)): row[i] for i in range(len(row)) if row[i] > 0}
+    capacity.update({(('column', j), 'sink'): column[j] for j in range(len(column)) if column[j] > 0})
+    capacity.update({(('row', i), ('column', j)): unbounded for i, j in edges})
+    value, flow = exact_max_flow(capacity, 'source', 'sink')
+    if value != total:
+        status = 'numerical failure' if total - value <= Fraction(equal_total_tolerance) * total else 'infeasible'
+        return dict(result, status=status, detail='no flow meets the margins on this support (short by %.6g)' % float(total - value))
+    used = {edge: flow[(('row', edge[0]), ('column', edge[1]))] for edge in edges}
+    for i, j in edges:
+        cycle = {(('column', k), ('row', r)): used[(r, k)] for r, k in edges if used[(r, k)] > 0 and (r, k) != (i, j)}
+        cycle.update({(('row', r), ('column', k)): unbounded for r, k in edges if (r, k) != (i, j)})
+        largest = used[(i, j)] + exact_max_flow(cycle, ('column', j), ('row', i))[0]
+        result['largest_share'][(i, j)] = float(largest / total)
+        if largest > 0:
+            result['reduced_support'][i, j] = True
+        else:
+            result['forced_zero'].append((i, j))
+    return result
+
+def fit_to_margins(prior, row, column, support, tolerance, max_iterations=PRIOR_SHARE_NUMERICS['max_iterations']):
+    """The matrix nearest the prior in generalized Kullback-Leibler divergence with these row and column sums, by row-then-column scaling.
+
+    The prior is restricted to the support and the margins are divided by their total while iterating, then the result is scaled back. Only the
+    prior's within-row and within-column ratios matter, so its row scale is not a weight. Pass a support from support_feasibility, without forced
+    zeros, or the scaling may only approach the margins.
+
+    Args:
+        prior (array): (n_rows, n_columns) non-negative prior.
+        row (array): row margins.
+        column (array): column margins, with the same total.
+        support (array): where flow is permitted.
+        tolerance (float): largest absolute margin residual accepted, in the margins' own units.
+        max_iterations (int): scalings before giving up.
+
+    Returns:
+        tuple: fitted matrix, iterations used, largest absolute margin residual, and whether it is within tolerance.
+    """
+    row, column = np.asarray(row, dtype=np.float64), np.asarray(column, dtype=np.float64)
+    total = row.sum()
+    fitted = np.where(support, np.asarray(prior, dtype=np.float64), 0.0)
+    if total == 0:
+        return np.zeros(fitted.shape), 0, 0.0, True
+    if fitted.sum() <= 0:
+        return np.zeros(fitted.shape), 0, float(max(row.max(), column.max())), False
+    fitted = fitted / fitted.sum()
+    row_share, column_share = row / total, column / total
+    residual = np.inf
+    for iteration in range(1, max_iterations + 1):
+        sums = fitted.sum(axis=1)
+        fitted = fitted * np.divide(row_share, sums, out=np.zeros_like(row_share), where=sums > 0)[:, None]
+        sums = fitted.sum(axis=0)
+        fitted = fitted * np.divide(column_share, sums, out=np.zeros_like(column_share), where=sums > 0)[None, :]
+        residual = max(np.abs(fitted.sum(axis=1) - row_share).max(), np.abs(fitted.sum(axis=0) - column_share).max()) * total
+        if residual <= tolerance:
+            return fitted * total, iteration, float(residual), True
+    return fitted * total, max_iterations, float(residual), False
+
+def infeasible_on_prior(prior, row, column, support, equal_total_tolerance):
+    """Why no scaling of the prior can meet the margins, or '' where that is not shown.
+
+    Scaling never fills a pair whose prior is zero, such as a pair the history never saw at a proportional weight of 0. The margins can then be met on
+    the pair support and still be out of reach. Only an exact support check on the pairs with a positive prior is taken as proof.
+    """
+    feasibility = support_feasibility(row, column, support & (prior > 0), equal_total_tolerance)
+    return feasibility['detail'] if feasibility['status'] == 'infeasible' else ''
+
+def can_complete_rounding(rows, columns, candidates, n_columns):
+    """Whether one more cell on some of the candidate pairs, at most one each, can make up exactly the rows and columns still owed."""
+    if rows.sum() != columns.sum() or np.any(rows < 0) or np.any(columns < 0):
+        return False
+    capacity = {('source', ('row', i)): int(r) for i, r in enumerate(rows) if r > 0}
+    capacity.update({(('column', j), 'sink'): int(c) for j, c in enumerate(columns) if c > 0})
+    capacity.update({(('row', p // n_columns), ('column', p % n_columns)): 1 for p in candidates})
+    return exact_max_flow(capacity, 'source', 'sink')[0] == int(rows.sum())
+
+def round_to_margins(exact, row, column, support, snap_tolerance=PRIOR_SHARE_NUMERICS['snap_tolerance']):
+    """Whole cells with exactly these row and column sums, each pair the floor or the ceiling of its exact value, zero off the support.
+
+    Floors come first. Each remaining cell goes up by one in the order: remainder rounded to 1e-9 (largest first), then the exact value at full
+    precision (largest first), then pair order (row by row). A cell goes up only if the rows and columns still owed can then be completed from the
+    cells after it, so the greedy never strands a row. Such a rounding always exists when the exact matrix has these margins. Values within
+    snap_tolerance of a whole number are first treated as that number. If that leaves no completion, the unsnapped values are used.
+
+    Args:
+        exact (array): (n_rows, n_columns) non-negative values with row sums row and column sums column, up to rounding error.
+        row (array): whole-number row sums.
+        column (array): whole-number column sums.
+        support (array): where cells are permitted.
+
+    Returns:
+        tuple: (n_rows, n_columns) whole cells or None, and a status: 'snapped', 'unsnapped' or 'numerical failure'.
+    """
+    row, column = np.asarray(row, dtype=np.int64), np.asarray(column, dtype=np.int64)
+    exact = np.where(support, np.maximum(np.asarray(exact, dtype=np.float64), 0.0), 0.0)
+    n_columns = exact.shape[1]
+
+    def attempt(values):
+        floors = np.floor(values).astype(np.int64)
+        remainder = values - floors
+        rows, columns = row - floors.sum(axis=1), column - floors.sum(axis=0)
+        rounded = np.round(remainder, 9).ravel()
+        candidates = sorted((p for p in range(values.size) if support.flat[p] and remainder.flat[p] > 0),
+                            key=lambda p: (-rounded[p], -values.flat[p], p))
+        if not can_complete_rounding(rows, columns, candidates, n_columns):
+            return None
+        for k, p in enumerate(candidates):
+            i, j = divmod(p, n_columns)
+            if rows[i] > 0 and columns[j] > 0:
+                rows[i] -= 1
+                columns[j] -= 1
+                if can_complete_rounding(rows, columns, candidates[k + 1:], n_columns):
+                    floors[i, j] += 1
+                else:
+                    rows[i] += 1
+                    columns[j] += 1
+        if rows.any() or columns.any():
+            return None
+        return floors
+
+    nearest = np.round(exact)
+    for status, values in (('snapped', np.where(np.abs(exact - nearest) <= snap_tolerance, nearest, exact)), ('unsnapped', exact)):
+        cells = attempt(values)
+        if cells is not None:
+            within = (cells >= np.floor(values)) & (cells <= np.ceil(values))
+            if (cells.sum(axis=1) == row).all() and (cells.sum(axis=0) == column).all() and within.all() and not cells[~support].any():
+                return cells, status
+    return None, 'numerical failure'
+
+def preferred_flows_from_prior(prior, loss_cells, gain_cells, support, numerics):
+    """Whole-cell from-to counts for one pass of the prior-based rules: support check, count fit of the prior, controlled rounding.
+
+    Returns:
+        tuple: (n_classes, n_classes) whole cells or None, and a dict with status ('ok' or the reason it failed) and what was found.
+    """
+    n = len(loss_cells)
+    info = {'status': 'ok', 'forced_zero_counts': [], 'fit_iterations_counts': 0, 'fit_residual_counts': 0.0, 'rounding': ''}
+    if loss_cells.sum() == 0:
+        return np.zeros((n, n), dtype=np.int64), info
+    # Whole-cell margins must balance exactly: at a billion cells a one-cell imbalance is within any relative tolerance but is still a cell.
+    feasibility = support_feasibility(loss_cells, gain_cells, support, equal_total_tolerance=0)
+    info['forced_zero_counts'] = feasibility['forced_zero']
+    if feasibility['status'] != 'feasible':
+        info['status'] = 'count margins infeasible on pair support: ' + feasibility['detail']
+        return None, info
+    fitted, iterations, residual, converged = fit_to_margins(prior, loss_cells, gain_cells, feasibility['reduced_support'],
+                                                             numerics['fit_tolerance_counts'], numerics['max_iterations'])
+    info.update({'fit_iterations_counts': iterations, 'fit_residual_counts': residual})
+    if not converged:
+        impossible = infeasible_on_prior(prior, loss_cells, gain_cells, support, 0)
+        info['status'] = ('count margins infeasible on historical prior support: ' + impossible if impossible else
+                          'numerical failure: count fit did not converge (residual %.3g cells after %d iterations)' % (residual, iterations))
+        return None, info
+    cells, rounding = round_to_margins(fitted, loss_cells, gain_cells, feasibility['reduced_support'], numerics['snap_tolerance'])
+    info['rounding'] = rounding
+    if cells is None:
+        info['status'] = 'numerical failure: no floor-or-ceiling rounding found'
+    return cells, info
+
+def suitability_scores(layers_3d, coefficients, layer_types):
+    """The scores both allocation kernels rank by: additive layers summed (type 2), then multiplicative layers applied (type 1)."""
+    if not np.isin(layer_types, (1, 2)).all():
+        raise NameError('layer_types must be 1 (multiplicative) or 2 (additive).')
+    scores = np.tensordot(coefficients[:, layer_types == 2], layers_3d[layer_types == 2], axes=1)
+    for k in np.flatnonzero(layer_types == 1):
+        scores *= 1.0 - (1.0 - coefficients[:, k])[:, None, None] * layers_3d[k]
+    return scores
+
+def group_cells_by_donor_and_eligibility(start, valid, class_ids, eligible):
+    """Cells of one class that may become the same classes are interchangeable when only numbers or areas matter.
+
+    Returns:
+        tuple: class position of each group, (n_groups, n_classes) whether it may become each class, and the group of each cell, -1 where a cell may not change.
+    """
+    n = len(class_ids)
+    movable = np.array([(start == i) & (valid == 1) for i in class_ids])
+    codes = (eligible * (2 ** np.arange(n))[:, None, None]).sum(axis=0)
+    position = np.where(movable.any(axis=0), movable.argmax(axis=0), -1)
+    inside = position >= 0
+    groups, labels = np.unique(np.stack([position, codes])[:, inside], axis=1, return_inverse=True)
+    group_of_cell = np.full(start.shape, -1)
+    group_of_cell[inside] = labels.ravel()
+    return groups[0], (groups[1][:, None] // (2 ** np.arange(n))) % 2 == 1, group_of_cell
+
+def find_impossible_requests(request, tolerance, donor, can_become, group_ha):
+    """Which classes no whole-cell net allocation can meet, shown by a relaxation that lets every cell be split.
+
+    Only losing classes give land, only gaining classes take it, and no class moves further than its request plus the tolerance. What the relaxation cannot
+    reach, whole cells cannot reach either. What it can reach may still be out of reach in whole cells.
+
+    Args:
+        request (array): net hectares per class, gains positive.
+        tolerance (float): hectares a class may miss by and still be met.
+        donor (array): class position of each group of interchangeable cells.
+        can_become (array): (n_groups, n_classes) whether the group may become the class.
+        group_ha (array): hectares of each group.
+
+    Returns:
+        tuple: (n_classes,) True where the class cannot be met whatever the others get, and whether the classes cannot all be met together.
+    """
+    from scipy.optimize import linprog
+    n = len(request)
+    pairs = [(g, j) for g in range(len(donor)) for j in range(n) if can_become[g, j] and request[donor[g]] < 0 and request[j] > 0]
+    size, moved = np.abs(request), np.zeros((n, len(pairs)))
+    for v, (g, j) in enumerate(pairs):
+        moved[donor[g], v] = moved[j, v] = 1
+    needed = np.maximum(size - tolerance, 0.0)
+    if not pairs:
+        return needed > 1e-9, bool((needed > 1e-9).any())
+    limits = np.vstack([np.array([[float(g == h) for g, _ in pairs] for h in range(len(donor))]), moved])
+    bounds = np.concatenate([group_ha, size + tolerance])
+    alone = np.array([needed[k] > 1e-9 and -linprog(-moved[k], A_ub=limits, b_ub=bounds, method='highs').fun < needed[k] - 1e-6 for k in range(n)])
+    together = linprog(np.zeros(len(pairs)), A_ub=np.vstack([limits, -moved]), b_ub=np.concatenate([bounds, 1e-6 - needed]), method='highs')
+    return alone, together.status == 2
+
+PRIOR_FROM_TO_RULES = ('proportional_joint_rounding', 'historical_joint_rounding')
+
+def place_net_change_in_cell(request, start, layers, coefficients, layer_types, valid, class_ids, area, donor, can_become, group_of_cell, from_to_rule,
+                             max_passes, history=None, numerics=None, diagnostics=None):
+    """Place one coarse cell's net request for allocate_net_change.
+
+    For the prior-based rules the from-to split of each pass comes from preferred_flows_from_prior, then placeable_flows. If a losing class has no
+    receiver it may become, the hectare or count margins cannot be met on the pair support, or a numerical step fails, the cell is left unchanged and
+    diagnostics['status'] says why. Nothing falls back to another rule.
+
+    Args:
+        history (array): pooled gross historical transitions for 'historical_joint_rounding', else None.
+        numerics (dict): settings as in PRIOR_SHARE_NUMERICS, for the prior-based rules.
+        diagnostics (dict): filled with the working margins, the status and one record per pass, if given.
+
+    Returns:
+        tuple: the map, and whether the split asked for cells that could not be placed.
+    """
+    from seals import seals_cython_functions
+    from_to_rule = canonical_from_to_rule(from_to_rule)
+    n = len(class_ids)
+    tolerance = area[valid == 1].max(initial=0.0)
+    initial = np.array([area[start == i].sum() for i in class_ids])
+    movable = np.array([(start == i) & (valid == 1) for i in class_ids])
+    stock, stock_cells = np.array([area[m].sum() for m in movable]), movable.sum(axis=(1, 2))
+    loss, gain = np.minimum(np.maximum(-request, 0.0), stock), np.maximum(request, 0.0)
+    # Where the totals differ by more than a cell, the larger one is reduced in proportion and the difference is reported.
+    if loss.any() and gain.any() and abs(loss.sum() - gain.sum()) > tolerance:
+        total = min(loss.sum(), gain.sum())
+        loss, gain = loss * total / loss.sum(), gain * total / gain.sum()
+    target = gain - loss
+    best, best_error, best_short, seen = start, np.abs(target).max(initial=0.0), False, set()
+    record = diagnostics if diagnostics is not None else {}
+    record.update({'status': 'ok', 'requested_ha': np.array(request, dtype=np.float64), 'working_loss_ha': loss.copy(), 'working_gain_ha': gain.copy(),
+                   'passes': []})
+    if not (loss.any() and gain.any()):
+        return best, best_short
+    group_sizes = np.bincount(group_of_cell[group_of_cell >= 0], minlength=len(donor))
+    prior = support = None
+    if from_to_rule in PRIOR_FROM_TO_RULES:
+        support = pair_support(donor, can_become, n)
+        historical = from_to_rule == 'historical_joint_rounding'
+        prior, fallback, unsupported = transition_prior(loss, gain, support, history if historical else None, numerics['alpha'] if historical else 1.0)
+        record.update({'pair_support': support, 'prior_ha': prior, 'history_fallback_classes': [int(class_ids[k]) for k in np.flatnonzero(fallback)]})
+        if unsupported.any():
+            record['status'] = 'refused: positive donor with no permissible recipient, classes ' + str([int(class_ids[k]) for k in np.flatnonzero(unsupported)])
+            return start, False
+        if abs(loss.sum() - gain.sum()) <= numerics['equal_total_tolerance'] * max(loss.sum(), gain.sum()):
+            feasibility = support_feasibility(loss, gain, support, numerics['equal_total_tolerance'])
+            record.update({'forced_zero_ha': feasibility['forced_zero'], 'largest_share_ha': feasibility['largest_share'],
+                           'hectare_total_adjustment_ha': feasibility['total_adjustment']})
+            if feasibility['status'] != 'feasible':
+                kind = 'hectare margins infeasible on pair support' if feasibility['status'] == 'infeasible' else 'numerical failure in hectare support check'
+                record['status'] = 'refused: ' + kind + ': ' + feasibility['detail']
+                return start, False
+            # The fit targets the margins the support check judged: the gains scaled to the loss total, a change within equal_total_tolerance.
+            # The working and requested hectares are not changed, and the fit's gap to the unscaled working margins is recorded beside it.
+            fit_gain = gain * (loss.sum() / gain.sum())
+            fitted, iterations, residual, converged = fit_to_margins(prior, loss, fit_gain, feasibility['reduced_support'],
+                                                                     numerics['fit_tolerance_normalized'] * loss.sum(), numerics['max_iterations'])
+            gap = max(np.abs(fitted.sum(axis=1) - loss).max(), np.abs(fitted.sum(axis=0) - gain).max())
+            record.update({'hectare_fit': fitted, 'hectare_fit_iterations': iterations, 'hectare_fit_residual_ha': residual, 'hectare_fit_gain_ha': fit_gain,
+                           'hectare_fit_gap_to_working_ha': float(gap)})
+            if not converged:
+                impossible = infeasible_on_prior(prior, loss, fit_gain, support, numerics['equal_total_tolerance'])
+                record['status'] = 'refused: ' + (
+                    'hectare margins infeasible on historical prior support: ' + impossible if impossible else
+                    'numerical failure: hectare fit did not converge (residual %.3g ha after %d iterations)' % (residual, iterations))
+                return start, False
+        else:
+            # Unequal only within one cell's area, which the inherited rule leaves as it is. The hectare fit is a diagnostic, so it is not run.
+            record['hectare_fit_note'] = 'working hectare margins differ by %.6g ha after the inherited stock cap, within tolerance; hectare fit not run' % (
+                loss.sum() - gain.sum())
+    donor_ha, receiver_ha = np.full(n, area[valid == 1].mean()), np.full(n, area[valid == 1].mean())
+    for _ in range(max_passes):
+        loss_exact, gain_exact = loss / donor_ha, gain / receiver_ha
+        loss_cells = np.minimum(apportion_whole_cells(loss_exact, int(round((loss_exact.sum() + gain_exact.sum()) / 2))), stock_cells)
+        gain_cells = apportion_whole_cells(gain_exact, int(loss_cells.sum()))
+        step = {'loss_cells': loss_cells, 'gain_cells': gain_cells}
+        if prior is None:
+            flows = split_losses_among_gains(loss_cells, gain_cells)
+            step['preferred'] = flows
+            if from_to_rule == 'proportional_capacity':
+                flows, step['largest_placeable'] = placeable_flows(loss_cells, gain_cells, flows, donor, can_become, group_sizes)
+        else:
+            preferred, info = preferred_flows_from_prior(prior, loss_cells, gain_cells, support, numerics)
+            step.update(info)
+            if preferred is None:
+                record['passes'].append(step)
+                record['status'] = 'refused: ' + info['status']
+                return start, False
+            step['preferred'] = preferred
+            flows, step['largest_placeable'] = placeable_flows(loss_cells, gain_cells, preferred, donor, can_become, group_sizes)
+        step['flows'] = flows
+        record['passes'].append(step)
+        if flows.tobytes() in seen:
+            break
+        seen.add(flows.tobytes())
+        result = seals_cython_functions.seals_allocation_from_change_matrix(
+            flows[None, None].astype(np.float64), start, layers, coefficients, layer_types, valid, class_ids, area, '', 0.0, '')
+        change = np.array([area[result == i].sum() for i in class_ids]) - initial
+        error = np.abs(change - target).max()
+        step.update({'placed_cells': int((result != start).sum()), 'change_ha': change})
+        if error < best_error or best is start:
+            best, best_error, best_short = result, error, bool((result != start).sum() < loss_cells.sum())
+            record['best_pass'] = len(record['passes']) - 1
+        if error <= tolerance:
+            break
+        changed = result != start
+        if not changed.any():
+            break
+        # A class with nothing placed yet is counted with the cells that did change, so it does not distort the others.
+        for k, i in enumerate(class_ids):
+            taken, given = changed & (result == i), changed & (start == i)
+            receiver_ha[k] = area[taken if taken.any() else changed].mean()
+            donor_ha[k] = area[given if given.any() else changed].mean()
+    return best, best_short
+
+def allocate_net_change(signed_ha, lulc, layers_3d, coefficients, layer_types, valid_mask, class_ids, ha, from_to_rule, max_passes=15, history_ha=None,
+                        numerics=None, diagnostics=None):
+    """Place net gains and net losses together, so each class ends every coarse cell at its area plus its request, and report what cannot be met.
+
+    The request says what each class gains or loses, not which class takes from which. from_to_rule supplies that. Cells are then chosen by
+    seals_allocation_from_change_matrix, the allocator calibration uses, so the eligibility, competition, tie and mask rules are its own. Only net change is
+    placed: a class that gains gives up no cell and a class whose request is zero is left alone. Whole cells are placed, so a coarse cell with
+    unequal cell areas is repeated with adjusted counts until every class is within its largest cell, at most max_passes times, and the pass
+    with the smallest error is kept.
+
+    from_to_rule:
+        'proportional': every gaining class takes from every losing class in proportion to its request.
+        'proportional_capacity': the same, changed as little as needed where the split, but not the totals, could not be placed. When several changes
+            are equally small, the solver picks one, so renaming the classes can change it.
+        'proportional_joint_rounding' (experimental): the proportional shares, restricted to the pairs the cells allow, fitted to each pass's
+            whole-cell totals (fit_to_margins), rounded with every pair at the floor or ceiling of its share (round_to_margins), then repaired as
+            above. It differs from 'proportional_capacity' only in how the split is rounded and in respecting pair support before the repair.
+        'historical_joint_rounding' (experimental): as 'proportional_joint_rounding', with each donor's shares taken from history_ha mixed with the
+            proportional shares by numerics['alpha'] (transition_prior). With alpha = 1, or no history for a donor, it equals the line above.
+        Aliases (NET_CHANGE_FROM_TO_RULE_ALIASES) are accepted and replaced by these names first: 'proportional_unadjusted',
+            'proportional_group_adjusted', and the earlier names 'controlled_proportional_repaired' and 'historical_repaired'.
+        The two experimental rules refuse a coarse cell, leaving it unchanged with reason 'refused: ...', where a losing class has no receiver it may
+        become, the margins cannot be met on the pairs the cells allow, or a numerical step fails.
+
+    Args:
+        signed_ha (array): (n_classes, coarse rows, coarse cols) net hectares, gains positive.
+        lulc (array): (rows, cols) start map.
+        layers_3d (array): (n_layers, rows, cols).
+        coefficients (array): (n_classes, n_layers), in the order of class_ids.
+        layer_types (array): 2 additive, 1 multiplicative.
+        valid_mask (array): 1 where a cell may change. Protected land is 0 and gives nothing.
+        class_ids (array): ids of the classes in the coefficients' order.
+        ha (array): (rows, cols) hectares of each cell.
+        history_ha (array): (n_classes, n_classes) pooled gross historical transition hectares, row class to column class, for 'historical_joint_rounding'.
+        numerics (dict): overrides of PRIOR_SHARE_NUMERICS for the experimental rules.
+        diagnostics (list): if given, one dict per coarse cell is appended with its row, column and what place_net_change_in_cell recorded.
+
+    Returns:
+        tuple: the map, and a DataFrame with one row per coarse cell and class. tolerance_ha is the coarse cell's largest valid cell. reason is given where a
+            class is not met. Shown to be impossible for any whole-cell net allocation with these scores and this mask: 'loss exceeds the land that may
+            change', 'impossible with these scores and requests' (the class itself), 'impossible together with the other requests'. The request's own
+            fault: 'request does not balance' (the classes on the larger side). Otherwise the procedure missed it and nothing shows that it is impossible:
+            'not placed by this split, not shown impossible' or 'whole cells, not shown impossible'. In a coarse cell an experimental rule refused,
+            every class with a nonzero request is not met, however small the request, and its reason is the refusal.
+    """
+    from_to_rule = canonical_from_to_rule(from_to_rule)
+    if from_to_rule not in NET_CHANGE_FROM_TO_RULES:
+        raise NameError('from_to_rule must be one of ' + ', '.join(NET_CHANGE_FROM_TO_RULES) + ' (or an alias in NET_CHANGE_FROM_TO_RULE_ALIASES), not ' +
+                        str(from_to_rule))
+    if (from_to_rule == 'historical_joint_rounding') != (history_ha is not None):
+        raise NameError('history_ha is required by historical_joint_rounding and used by no other rule.')
+    numerics = dict(PRIOR_SHARE_NUMERICS, **(numerics or {}))
+    class_ids, layer_types = np.asarray(class_ids, dtype=np.int64), np.asarray(layer_types, dtype=np.int64)
+    lulc, valid_mask = np.asarray(lulc, dtype=np.int64), np.asarray(valid_mask, dtype=np.int64)
+    layers_3d, coefficients = np.asarray(layers_3d, dtype=np.float64), np.ascontiguousarray(coefficients, dtype=np.float64)
+    signed_ha, ha = np.asarray(signed_ha, dtype=np.float64), np.asarray(ha, dtype=np.float64)
+    if not (np.all(np.isfinite(signed_ha)) and np.all(np.isfinite(ha[valid_mask == 1]))):
+        raise NameError('Requests and cell areas must be finite.')
+    n, n_rows, n_cols = signed_ha.shape
+    resolution = lulc.shape[0] // n_rows
+    if lulc.shape != (n_rows * resolution, n_cols * resolution) or coefficients.shape != (len(class_ids), len(layers_3d)) or n != len(class_ids):
+        raise NameError('The map must hold a whole number of cells per coarse cell, with one request and one row of coefficients per class.')
+    scores = suitability_scores(layers_3d, coefficients, layer_types)
+    with np.errstate(invalid='ignore'):
+        eligible = (scores != 0) & (scores > -999999999.0) & (valid_mask == 1)
+    projected, rows = lulc.copy(), []
+    for r, c in itertools.product(range(n_rows), range(n_cols)):
+        block = np.s_[r * resolution:(r + 1) * resolution, c * resolution:(c + 1) * resolution]
+        blocks = (slice(None),) + block
+        start, valid, area, request = [np.ascontiguousarray(a) for a in (lulc[block], valid_mask[block], ha[block], signed_ha[:, r, c])]
+        donor, can_become, group_of_cell = group_cells_by_donor_and_eligibility(start, valid, class_ids, eligible[blocks])
+        record = {}
+        result, short = place_net_change_in_cell(request, start, np.ascontiguousarray(layers_3d[blocks]), coefficients, layer_types, valid, class_ids, area,
+                                                 donor, can_become, group_of_cell, from_to_rule, max_passes, history_ha, numerics, record)
+        if diagnostics is not None:
+            diagnostics.append(dict(record, coarse_row=r, coarse_col=c))
+        projected[block] = result
+        tolerance = float(area[valid == 1].max(initial=0.0))
+        initial, final = [np.array([area[a == i].sum() for i in class_ids]) for a in (start, result)]
+        met = np.abs(final - initial - request) <= tolerance + 1e-6
+        reasons = [''] * n
+        if record['status'] != 'ok':
+            # A refused cell is left unchanged, so a request within one cell would otherwise look met.
+            met &= request == 0
+            reasons = [record['status'] if request[k] != 0 else '' for k in range(n)]
+        elif not met.all():
+            group_ha = np.array([area[group_of_cell == g].sum() for g in range(len(donor))])
+            stock = np.array([area[(start == i) & (valid == 1)].sum() for i in class_ids])
+            alone, together = find_impossible_requests(request, tolerance, donor, can_become, group_ha)
+            for k in np.flatnonzero(~met):
+                if -request[k] > stock[k] + tolerance:
+                    reasons[k] = 'loss exceeds the land that may change'
+                elif abs(request.sum()) > tolerance and request[k] * request.sum() > 0:
+                    reasons[k] = 'request does not balance'
+                elif alone[k]:
+                    reasons[k] = 'impossible with these scores and requests'
+                elif together:
+                    reasons[k] = 'impossible together with the other requests'
+                else:
+                    reasons[k] = ('not placed by this split' if short else 'whole cells') + ', not shown impossible'
+        for k, i in enumerate(class_ids):
+            rows.append({'coarse_row': r, 'coarse_col': c, 'class_id': int(i), 'initial_ha': initial[k], 'requested_ha': request[k], 'final_ha': final[k],
+                         'residual_ha': final[k] - initial[k] - request[k], 'tolerance_ha': tolerance, 'met': bool(met[k]), 'reason': reasons[k]})
+    return projected, pd.DataFrame(rows)
+
+def allocate_net_change_for_tile(coarse_change_3d, lulc, layers_3d, coefficients, layer_types, valid_mask, class_ids, class_labels, ha, from_to_rule,
+                                 report_path, history_ha=None, numerics=None):
+    """allocate_net_change for one allocation tile, in the form the allocation task writes, and its report saved beside the tile.
+
+    Args:
+        coarse_change_3d (array): (n_changing_classes, coarse rows, coarse cols) net hectares, as the allocation task reads them.
+        coefficients (array): (n_changing_classes, n_layers).
+        class_ids, class_labels: the changing classes, in the order of coarse_change_3d.
+        from_to_rule (str): see allocate_net_change. There is no default.
+        report_path (str): where the report is written, with a class_label column added.
+        history_ha (array): for historical_joint_rounding only, as in allocate_net_change.
+        numerics (dict): overrides of PRIOR_SHARE_NUMERICS, as in allocate_net_change.
+
+    Returns:
+        tuple: the map, a (n_changing_classes, rows, cols) array that is 1 where the class was placed, and an array that is 1 where any class was.
+    """
+    if from_to_rule is None:
+        raise NameError('allocation_method net_change needs p.net_change_from_to_rule, one of ' + ', '.join(NET_CHANGE_FROM_TO_RULES) + '.')
+    projected, report = allocate_net_change(coarse_change_3d, lulc, layers_3d, coefficients, layer_types, valid_mask, class_ids, ha, from_to_rule,
+                                            history_ha=history_ha, numerics=numerics)
+    report.insert(3, 'class_label', [class_labels[list(class_ids).index(i)] for i in report['class_id']])
+    report.to_csv(report_path, encoding='utf-8-sig', index=False)
+    changed = projected != lulc
+    placed = np.stack([(changed & (projected == i)).astype(np.int64) for i in class_ids])
+    return projected, placed, changed.astype(np.int64)
 
 def regressor_ndv_mask(array, ndv):
     """Where a static regressor holds its declared no-data value.
