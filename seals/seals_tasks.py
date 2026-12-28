@@ -56,7 +56,18 @@ def project_aoi(p):
                 p.aoi_path = os.path.join(p.cur_dir, 'aoi_' + str(p.aoi) + '.gpkg')
                 p.aoi_label = p.aoi            
             
-                filter_column = p.regions_column_label # if it's exactly 3 characters, assume it's an ISO3 code.
+                # The AOI label may name a coarser unit than the regions the
+                # projections are accounted in (e.g. 'zaf' over AEZ zone ids).
+                # p.aoi_column_label names the vector column that holds AOI
+                # labels. It selects geometry only: regions_column_label still
+                # drives regional matching. Unset keeps the old behaviour.
+                aoi_column_label = getattr(p, 'aoi_column_label', None)
+                if aoi_column_label is None or (isinstance(aoi_column_label, str) and aoi_column_label.strip() == ''):
+                    filter_column = p.regions_column_label
+                else:
+                    if aoi_column_label not in gdf.columns:
+                        raise ValueError(f"aoi_column_label '{aoi_column_label}' is not a column of the regions vector file: {p.regions_vector_path}.")
+                    filter_column = aoi_column_label
                 filter_value = p.aoi
                
             
